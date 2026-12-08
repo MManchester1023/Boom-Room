@@ -3,6 +3,7 @@
 // Values are typical handbook figures and are placeholders until the validation
 // tests set tolerances (STATUS #6). Wood is treated as isotropic in M1; grain
 // direction arrives with splitting failure in M2.
+// Concrete tensile strength 1.5 MPa is Mat's call (2026-12-08, playtest round 1): ask before changing.
 static const Material kMaterials[MAT_COUNT] = {
     {"air",      0.f,    0.f,     0.f,   0.f,     0.f,     FailureCriterion::Rankine,  {0.f, 0.f, 0.f}},
     {"concrete", 2400.f, 30.0e9f, 0.20f, 30.0e6f, 1.5e6f, FailureCriterion::Rankine,  {0.50f, 0.50f, 0.48f}},
