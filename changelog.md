@@ -3,6 +3,8 @@
 Newest first. ✔ #N marks a finished STATUS item.
 
 ## 2026-12-08
+- ✔ #12 (B + D) Concrete tensile strength 3 → 1.5 MPa: a tenth (0.3 MPa) overloaded 363 voxels at the tops of the undamaged room's walls, so 1.5 is the lowest round value that keeps it standing (max load 74% of strength). Shock: on the first stress check after voxels fail, each voxel's increase in load counts double (`Tuning::shockFactor` 2, a guess). With both side walls removed the roof now falls; before, it stood. Weak joints (A) and slenderness (C) are not built.
+- ✔ #13 Load view: square-root colour scale, so 6% of strength is yellow-green, 25% yellow, 56% orange and 100% red. The health view keeps its linear scale.
 - Playtest round 1 logged (load model too forgiving, only falls when fully cut free; load view all green); added STATUS #12 and #13.
 - ✔ #3 M1 destruction core: C++/Vulkan app (`build/boomroom.exe`) with one room of concrete, steel, wood and glass; voxel FEM load-path solver (multigrid-preconditioned CG on its own thread); voxels fail when stress exceeds strength (Rankine for brittle, von Mises for steel), all overloaded voxels per wave; unsupported pieces fall and land; damage tool with health and Worley cracks; ImGui lab overlay with load, health and material views and frame timings. 7 sim tests pass; `--selftest` checks renders and a one-wall collapse (32 pieces fall and land). Material strengths, the 400-iteration cap and the 8 ms tick budget are guesses. Added #9 (look it over), #10 (solver speed), #11 (debris).
 - ✔ #8 Vulkan SDK 1.4.363.1 checked: glslc compiles and spirv-val passes a compute shader; gcc builds and links a test against vulkan-1; validation layer loads; RX 6650 XT reports Vulkan 1.4.315.

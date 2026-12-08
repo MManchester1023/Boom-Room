@@ -27,6 +27,7 @@ public:
         double solveTolerance = 1e-4;   // relative CG residual counted as converged
         double tickBudgetMs = 8.0;      // CG time per tick on the sim thread
         int maxSolveIterations = 400;   // after this many CG iterations, check stress anyway (guess)
+        float shockFactor = 2.0f;       // load multiplier for the first check after voxels fail (guess)
     };
 
     struct Stats {
@@ -108,10 +109,11 @@ private:
     std::vector<Chunk> chunks_;
     int32_t nextChunkId_ = 0;
     bool topologyDirty_ = true, stiffnessDirty_ = false, stressChecked_ = false;
+    bool shockPending_ = false;  // voxels failed since the last stress check
     bool solving_ = false;
     double solveWallMs_ = 0;
     std::vector<FemSolver::ElementStress> elemStress_;
-    std::vector<float> s1_, s3_, util_;
+    std::vector<float> s1_, s3_, util_, prevUtil_;
     bool voxelsChanged_ = true, stressChanged_ = true;
 
     struct Edit {

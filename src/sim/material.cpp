@@ -5,7 +5,7 @@
 // direction arrives with splitting failure in M2.
 static const Material kMaterials[MAT_COUNT] = {
     {"air",      0.f,    0.f,     0.f,   0.f,     0.f,     FailureCriterion::Rankine,  {0.f, 0.f, 0.f}},
-    {"concrete", 2400.f, 30.0e9f, 0.20f, 30.0e6f, 3.0e6f,  FailureCriterion::Rankine,  {0.50f, 0.50f, 0.48f}},
+    {"concrete", 2400.f, 30.0e9f, 0.20f, 30.0e6f, 1.5e6f, FailureCriterion::Rankine,  {0.50f, 0.50f, 0.48f}},
     {"steel",    7850.f, 200.e9f, 0.30f, 250.e6f, 250.e6f, FailureCriterion::VonMises, {0.36f, 0.38f, 0.40f}},
     {"wood",     500.f,  11.0e9f, 0.30f, 30.0e6f, 20.0e6f, FailureCriterion::Rankine,  {0.55f, 0.36f, 0.20f}},
     {"glass",    2500.f, 70.0e9f, 0.22f, 1.0e9f,  40.0e6f, FailureCriterion::Rankine,  {0.55f, 0.75f, 0.70f}},

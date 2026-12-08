@@ -162,6 +162,7 @@ void Simulation::fail_voxel(size_t v) {
     world_.damage[v] = 0;
     world_.chunk[v] = -1;
     ++stats_.failedVoxels;
+    shockPending_ = true;
     topologyDirty_ = true;
     voxelsChanged_ = true;
 }
@@ -177,6 +178,7 @@ void Simulation::apply_edits() {
             build_m1_room(world_);
             chunks_.clear();
             stats_ = Stats{};
+            shockPending_ = false;
             topologyDirty_ = true;
             voxelsChanged_ = true;
             continue;
@@ -323,7 +325,9 @@ void Simulation::check_stress() {
     ++stats_.stressChecks;
     stressChecked_ = true;
     fem_.compute_stress(world_, elemStress_, pool_);
-    std::fill(util_.begin(), util_.end(), 0.f);
+    prevUtil_.swap(util_);
+    util_.assign(world_.count(), 0.f);
+    if (prevUtil_.size() != util_.size()) prevUtil_.assign(util_.size(), 0.f);
     std::fill(s1_.begin(), s1_.end(), 0.f);
     std::fill(s3_.begin(), s3_.end(), 0.f);
     int over = 0;
@@ -340,10 +344,18 @@ void Simulation::check_stress() {
     stats_.overstressed = over;
     stats_.maxUtilization = maxU;
     stressChanged_ = true;
-    if (over == 0) return;
-    const float cut = 1.f;
-    for (size_t e = 0; e < elemStress_.size(); ++e)
-        if (elemStress_[e].utilization >= cut) fail_voxel(size_t(fem_.element_voxel(e)));
+    // Shock: right after voxels fail, the load they shed arrives suddenly, and a suddenly
+    // applied load strains a structure up to twice as much as the same load applied slowly.
+    // So on the first check after a failure, each voxel's increase in load since the last
+    // check counts shockFactor times over. The views still show the static load.
+    const float extra = shockPending_ ? tuning_.shockFactor - 1.f : 0.f;
+    shockPending_ = false;
+    for (size_t e = 0; e < elemStress_.size(); ++e) {
+        const size_t v = size_t(fem_.element_voxel(e));
+        const float u = elemStress_[e].utilization;
+        const float ue = u + extra * std::max(0.f, u - prevUtil_[v]);
+        if (ue >= 1.f) fail_voxel(v);
+    }
 }
 
 void Simulation::publish() {

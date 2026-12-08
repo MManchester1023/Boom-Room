@@ -51,9 +51,15 @@ float worley_edge(vec3 p) {
 
 // Lab ramps avoid the reserved fire (orange/white) and water (blue) colours as far as a
 // readable ramp allows: green (low) -> yellow -> red (at strength) -> magenta (over).
+// Green -> yellow at t = 0.5 -> red at t = 1.
+vec3 ramp3(float t) {
+    if (t < 0.5) return mix(vec3(0.10, 0.45, 0.15), vec3(0.85, 0.85, 0.10), t / 0.5);
+    return mix(vec3(0.85, 0.85, 0.10), vec3(0.80, 0.10, 0.10), (t - 0.5) / 0.5);
+}
+// Load as a fraction of strength. Square-root scale so low loads still show:
+// 6% of strength is yellow-green, 25% yellow, 56% orange, 100% red; magenta over strength.
 vec3 load_ramp(float u) {
     if (u >= 1.0) return vec3(0.85, 0.10, 0.85);
-    if (u < 0.5) return mix(vec3(0.10, 0.45, 0.15), vec3(0.85, 0.85, 0.10), u / 0.5);
-    return mix(vec3(0.85, 0.85, 0.10), vec3(0.80, 0.10, 0.10), (u - 0.5) / 0.5);
+    return ramp3(sqrt(max(u, 0.0)));
 }
-vec3 health_ramp(float h) { return load_ramp(min(1.0 - h, 0.999)); }
+vec3 health_ramp(float h) { return ramp3(clamp(1.0 - h, 0.0, 1.0)); }
