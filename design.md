@@ -1,17 +1,17 @@
 # Destruction Sandbox: Design Document (Working Draft)
 
-Status: Draft v0.1
-Owner: (you)
+Status: Draft v0.2
+Owner: Mat
 Last updated: 2026-12-08
 
 ---
 
 ## 1. Vision
 
-A voxel-based sandbox where the player is also the tester. The game is a playground for breaking things: walls, floors, vehicles, and buildings made of materials that behave according to real physical properties. The physics is more believable than most sandbox games, and the same systems double as an internal lab for testing new simulation methods.
+A voxel-based sandbox where the player is also the tester. The game is a playground for breaking things: walls, floors, and buildings made of materials that behave according to real physical properties. The physics is more believable than most sandbox games, and the same systems double as an internal lab for testing new simulation methods.
 
 **Two goals, one product:**
-- **Game:** Fun to experiment with. Players discover things, make messes, and reach goals that reward creative destruction.
+- **Game:** Fun to experiment with. Players discover things and make messes. Goals that reward creative destruction come after v1 (Section 13.4).
 - **Lab:** Measurable and repeatable. Developers can inspect what the physics is doing, save scenarios, and compare results before and after code changes.
 
 **Guiding rule:** If a feature makes the physics more accurate but less fun, it needs a reason to exist. If it makes the game more fun but breaks the physics checks, it needs a fix.
@@ -42,7 +42,7 @@ A voxel-based sandbox where the player is also the tester. The game is a playgro
 
 ## 3. Core Concepts
 
-- **Voxel:** The smallest unit of the world, a cube with material type, health, and stored load.
+- **Voxel:** The smallest unit of the world (10 cm, Section 13.1), a cube with material type, health, stored load, and temperature.
 - **Material:** A set of properties that defines how a voxel behaves (see Section 4).
 - **Load path:** The route weight and force take through the structure toward the ground.
 - **Chunk:** A group of voxels that breaks away as one rigid body.
@@ -63,6 +63,7 @@ Each material defines the following values. Starting values are placeholders and
 | Fracture style | Brittle, ductile, splitting, or spalling | Determines how failure looks |
 | Grain direction | Optional axis for splitting | Wood only |
 | Flammability | Rate fire spreads into this material | Wood high, concrete zero |
+| Thermal conductivity | Rate heat passes to neighboring voxels (Section 7.1) | Steel high, wood low, glass low |
 | Heat resistance | Temperature before damage | Steel high, glass low |
 | Blast absorption | How much explosive force is reduced passing through | Concrete high, glass low |
 | Fragment behavior | Shard, chunk, or dust | Glass shard, concrete chunk |
@@ -273,7 +274,7 @@ Realism needs checks with known answers. These run as scenarios.
 |---|---|---|
 | Cantilever beam | Wood beam supported at one end, load at free end | Sag matches textbook beam deflection formula within tolerance |
 | Stacked columns | Column of concrete blocks under load | Column fails at the expected load, not before |
-| Wall breach | Brick or concrete wall, charge at known distance | Breach size is consistent across repeated runs |
+| Wall breach | Concrete wall, charge at known distance | Breach size is consistent across repeated runs |
 | Shadowing | Charge behind a wall with objects at known distances | Protected objects take measurably less damage |
 | Glass shatter | Glass pane hit at fixed speed | Shard count and size distribution within expected range |
 | Fire spread | Wood and concrete layout, ignition at one point | Fire spreads through wood, stops at concrete |
@@ -308,7 +309,7 @@ Tolerances and expected values will be set during prototyping.
 
 **M5: Sandbox complete**
 - Town block fully playable as a sandbox
-- Scenario recorder working and available to all players
+- Scenario recorder working and available to all players (needs the replay decision in Section 13.5 first)
 - Playtest with at least three people
 
 **M6: Learned physics (stretch)**
@@ -330,13 +331,13 @@ Tolerances and expected values will be set during prototyping.
 - **Split of the 4 ms:** Load path updates about 1.5 ms, fire ticks about 0.5 ms amortized (they run at a lower rate), debris and particles about 1.5 ms, and the remaining 0.5 ms as headroom.
 - **Threading:** Simulation runs on worker threads, not the render thread. The reference CPU has 12 threads, so the load path solve can be split by region.
 - **Lab mode:** Lab overlays are allowed to exceed budget. Their frame times are reported separately so they don't distort play-mode numbers.
-- **Enforcement:** The lab overlay shows per-system frame time against these limits. Any system over budget for more than 5 seconds of play triggers a warning in the scenario log.
+- **Enforcement:** The lab overlay shows per-system frame time against these limits. Any system over budget for more than 5 seconds of play triggers a warning in the lab log (the scenario recorder is on hold).
 
 ### 13.3 Decided: Hardware Scope
 - **v1 targets the reference machine only** (Ryzen 5 5600X, RX 6650 XT, 32 GB RAM). Lower-end hardware is out of scope for v1 and can be revisited after playtesting.
 
 ### 13.4 Decided: Scope and Accuracy
-- **Concrete and steel are in v1.** v1 materials are wood, glass, concrete, steel, and fuel.
+- **Concrete and steel are in v1.** v1 materials are wood, glass, concrete, steel, dirt, rock, and fuel.
 - **Sandbox first.** v1 is an open sandbox with no goals or challenges. Goal design is deferred until the sandbox is stable.
 - **Scenario recorder is public.** Every player can save and replay scenarios.
 - **Accuracy is the priority.** Target the most accurate model achievable. When a feature runs over budget, rebuild it with a more efficient method rather than reducing accuracy by default. Learned models are a last resort for performance, not the first one.
@@ -361,20 +362,21 @@ Tolerances and expected values will be set during prototyping.
 
 The test map is a compact, modular set of zones. Each zone isolates one system so its behavior can be checked, and a final town block combines them for play.
 
-**Scale:** Voxel size is an open decision (see Section 13). A starting target of about 10 cm per voxel keeps rooms readable and performance manageable.
+**Scale:** 10 cm per voxel (decided in Section 13.1).
 
 ### 15.1 Zones
 
 | Zone | Contents | Tests served |
 |---|---|---|
-| Structural bay | Wood beam rig, stacked concrete columns, brick and concrete wall panels, glass panes | Cantilever beam, stacked columns, wall breach, glass shatter |
+| Structural bay | Wood beam rig, stacked concrete columns, concrete wall panels, glass panes | Cantilever beam, stacked columns, wall breach, glass shatter |
 | Fire houses | Two wooden rooms with fuel containers. One sealed, one with breakable windows. A concrete control room. | Fire spread, coupled fire loop, concrete barrier |
 | Blast corridor | Long corridor, open field, sensor rows at set distances | Channeling, scaling, heat falloff |
-| Water basin | Tank with a gate, stairwell, hydrostatic depth markers, drain | Hydrostatic pressure, dam break, volume conservation |
+| Water basin (v2) | Tank with a gate, stairwell, hydrostatic depth markers, drain | Hydrostatic pressure, dam break, volume conservation (v2 tests, Section 9.5) |
 | Crater yard | Soil and gravel plots of different depths | Cratering by charge size and soil type |
-| Town block | Mixed buildings with goals and objectives | Full-system playtesting |
+| Town block | Mixed buildings as an open sandbox (goals after v1, Section 13.4) | Full-system playtesting |
 
 ### 15.2 Lab Features on the Map
+- The water basin is built in v2. v1 water (simple grid fill, Section 9) is tested where it meets dirt and breaches (Section 17.2).
 - Each zone has a labeled plaque listing its expected values, so testers can compare results without looking anything up.
 - Sensors are placed at fixed distances and heights, and they log to the scenario recorder.
 - A reset button restores the zone to its saved starting state.

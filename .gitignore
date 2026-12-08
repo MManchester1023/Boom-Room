@@ -1,0 +1,21 @@
+# Build output
+build/
+out/
+*.o
+*.obj
+*.exe
+*.pdb
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Claude local settings
+.claude/settings.local.json

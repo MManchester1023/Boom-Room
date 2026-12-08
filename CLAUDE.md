@@ -39,5 +39,5 @@
   the `playtestnotes.md` row if it closes a note), CREDITS.md for new assets; commit and push, with the
   detail in the commit message. Then the short end-of-work reply (above).
   
-- No 3D software, 3D engines or downloaded art. Models are built in Python from simple shapes
-  (box, cylinder, ellipsoid, cone), textured procedurally and ray traced by `rt.c`.
+- No 3D software, 3D engines or downloaded art. World content is built in code from voxels and simple
+  shapes, with procedural colour and texture noise.
