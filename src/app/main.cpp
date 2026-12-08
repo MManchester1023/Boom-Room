@@ -94,6 +94,10 @@ void draw_lab_panel(UiState& ui, Simulation& sim, const Simulation::Snapshot& sn
     }
     if (ImGui::CollapsingHeader("Load paths", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Text("Voxels %zu   elements %zu   nodes %zu", s.solidVoxels, s.elements, s.nodes);
+        if (s.gpuSolve) ImGui::Text("Solver: GPU (%s)", sim.gpu_name().c_str());
+        else if (!sim.has_gpu()) ImGui::Text("Solver: %s", sim.gpu_name().c_str());  // "CPU (reason)"
+        else if (s.elements > 0) ImGui::Text("Solver: CPU (mesh over the GPU limits)");
+        else ImGui::Text("Solver: CPU");
         ImGui::Text("Solve: %s  residual %.1e", s.converged ? "converged" : "solving...", s.relativeResidual);
         ImGui::Text("Last solve: %d iterations, %.0f ms", s.lastSolveIterations, s.lastFullSolveMs);
         ImGui::Text("Max load %.0f%%   overstressed %d", s.maxUtilization * 100.f, s.overstressed);
