@@ -4,6 +4,7 @@ Open items, most important first. Numbers are stable IDs, not ranks. Finished it
 
 | # | Item | Needs from owner |
 |---|---|---|
+| 15 | Bug since the GPU solve (playtest round 2 #1): with the in-app 8 ms budget the GPU solve goes wrong (load up to 94x strength, floor fails, things appear to fall upward). Workaround: set `BOOM_CPU_SOLVE=1`. | Go-ahead to fix |
 | 9 | Look over M1 in the app (`build/boomroom.exe`): cracks, art look, lab overlay views, controls, collapse feel. Only checked by scripts so far. | Playtest |
 | 14 | If the room still holds up too well after B + D: weak joints (A) or slenderness (C), from playtest round 1. | Re-test, then pick |
 | 10 | Load-path solver still over budget. After three passes (2026-12-08): re-solves stop once the failing set is settled, and the CG solve runs on the GPU (~2.5–3x the CPU under load, ~1.5 ms GPU time per iteration), but big cascades still take 300–400 iterations (~0.5–1 s), and every landing debris piece triggers a re-solve; target 1.5 ms per frame (§13.2). Windowed local re-solves were tried and did not help. Next: rebuilding and uploading the levels after each wave now costs ~80 ms (CPU build + upload), so update the multigrid levels in place; then the coarsest-level solve (~40% of GPU time). | — |
