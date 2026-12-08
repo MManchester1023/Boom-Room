@@ -3,6 +3,7 @@
 Newest first. ✔ #N marks a finished STATUS item.
 
 ## 2026-12-08
+- ✔ #1 Tech stack decided: C++20 + Vulkan + SDL3 + Dear ImGui + VMA, CMake + gcc; recorded as design.md §13.5 (Open Questions moved to §13.6). Added #8: install the Vulkan SDK.
 - ✔ #2 Remote added (github.com/MManchester1023/Boom-Room) and first push.
 - Repo set up (git, `.gitignore`); Mat's original CLAUDE.md, agents.md and design.md committed unchanged as "Owner's edits".
 - CLAUDE.md and agents.md: removed the leftover `rt.c` / sprite / item-model rules from another project; agents.md now lists voxel-project work and uses scripted checks instead of screenshots for review.

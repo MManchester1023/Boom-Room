@@ -309,7 +309,7 @@ Tolerances and expected values will be set during prototyping.
 
 **M5: Sandbox complete**
 - Town block fully playable as a sandbox
-- Scenario recorder working and available to all players (needs the replay decision in Section 13.5 first)
+- Scenario recorder working and available to all players (needs the replay decision in Section 13.6 first)
 - Playtest with at least three people
 
 **M6: Learned physics (stretch)**
@@ -342,7 +342,17 @@ Tolerances and expected values will be set during prototyping.
 - **Scenario recorder is public.** Every player can save and replay scenarios.
 - **Accuracy is the priority.** Target the most accurate model achievable. When a feature runs over budget, rebuild it with a more efficient method rather than reducing accuracy by default. Learned models are a last resort for performance, not the first one.
 
-### 13.5 Open Questions
+### 13.5 Decided: Tech Stack
+- **Language:** C++20, built with CMake and gcc (MinGW-w64) on Windows.
+- **Graphics:** Vulkan, written directly with no 3D engine. Voxels are drawn by compute-shader ray marching over sparse voxel storage. Shaders are compiled to SPIR-V with the Vulkan SDK.
+- **Window and input:** SDL3.
+- **Lab overlay UI:** Dear ImGui.
+- **GPU memory:** Vulkan Memory Allocator (VMA).
+- **Simulation:** Plain C++ on a worker-thread pool, separate from the render thread (Section 13.2).
+- **Offline tools:** Python with numpy for validation analysis, and later for surrogate model training (Section 8).
+- Third-party libraries are listed in CREDITS.md with their licences.
+
+### 13.6 Open Questions
 - (On hold) Must shared scenarios replay identically on every machine, or is a close match enough? Exact replay requires deterministic simulation, and Section 2 currently places cross-machine determinism out of scope. This needs a decision before the scenario recorder is built.
 
 ---
