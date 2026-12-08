@@ -3,6 +3,7 @@
 Newest first. ✔ #N marks a finished STATUS item.
 
 ## 2026-12-08
+- ✔ #15 Closed: Mat chose to leave the floor failures as they are (the model's result, not a bug). Playtest round 2 #1 closed.
 - Lab panel, Load paths: new "Solver:" line shows GPU (device name) or CPU, with the reason when the CPU is used (no suitable GPU, `BOOM_CPU_SOLVE`, or the mesh is over the GPU limits).
 - #15 probed: not a GPU bug. The floor failures happen on the CPU too (with or without the budget) and are what the model computes: landed debris joins the structure and overloads the floor slab. No upward motion found in the sim. Cold start for bad warm starts tried and dropped (no change). Options logged in playtest round 2 #1b; waiting on Mat.
 - Playtest round 2 logged: pieces and the floor fall upward since the GPU solve. A probe shows the GPU solve goes wrong when the 8 ms budget cuts a solve short; added STATUS #15.
