@@ -3,7 +3,7 @@
 Newest first. ✔ #N marks a finished STATUS item.
 
 ## 2026-12-08
-- Playtest round 1 logged (load model too forgiving; load view all green); added STATUS #12 and #13.
+- Playtest round 1 logged (load model too forgiving, only falls when fully cut free; load view all green); added STATUS #12 and #13.
 - ✔ #3 M1 destruction core: C++/Vulkan app (`build/boomroom.exe`) with one room of concrete, steel, wood and glass; voxel FEM load-path solver (multigrid-preconditioned CG on its own thread); voxels fail when stress exceeds strength (Rankine for brittle, von Mises for steel), all overloaded voxels per wave; unsupported pieces fall and land; damage tool with health and Worley cracks; ImGui lab overlay with load, health and material views and frame timings. 7 sim tests pass; `--selftest` checks renders and a one-wall collapse (32 pieces fall and land). Material strengths, the 400-iteration cap and the 8 ms tick budget are guesses. Added #9 (look it over), #10 (solver speed), #11 (debris).
 - ✔ #8 Vulkan SDK 1.4.363.1 checked: glslc compiles and spirv-val passes a compute shader; gcc builds and links a test against vulkan-1; validation layer loads; RX 6650 XT reports Vulkan 1.4.315.
 - ✔ #1 Tech stack decided: C++20 + Vulkan + SDL3 + Dear ImGui + VMA, CMake + gcc; recorded as design.md §13.5 (Open Questions moved to §13.6). Added #8: install the Vulkan SDK.
