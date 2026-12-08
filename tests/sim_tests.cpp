@@ -1,0 +1,263 @@
+// Headless unit tests for the voxel destruction simulation. No framework: CHECK records
+// failures, each test prints PASS/FAIL, main returns nonzero if any test failed.
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "sim/fem.h"
+#include "sim/material.h"
+#include "sim/simulation.h"
+#include "sim/world.h"
+
+namespace {
+
+int g_failures = 0;  // CHECKs failed in the current test
+
+#define CHECK(cond)                                                                \
+    do {                                                                           \
+        if (!(cond)) {                                                             \
+            std::printf("    CHECK failed: %s (line %d)\n", #cond, __LINE__);      \
+            ++g_failures;                                                          \
+        }                                                                          \
+    } while (0)
+
+using Clock = std::chrono::steady_clock;
+double ms_since(Clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+}
+
+double rel_err(double a, double b) { return std::fabs(a - b) / std::fabs(b); }
+
+// Runs ticks until the solve has converged and the stress check has run. The time budget
+// is lifted so one tick normally does it. The first check applies no damage.
+void solve_by_step(Simulation& sim, int maxTicks = 200) {
+    sim.tuning().tickBudgetMs = 1e9;
+    for (int i = 0; i < maxTicks; ++i) {
+        sim.step(0.016);
+        if (sim.stats().converged && sim.stats().lastSolveIterations > 0) break;
+    }
+}
+
+constexpr double kVox3 = double(kVoxelSize) * kVoxelSize * kVoxelSize;
+
+// Concrete column 3x3 footprint, 30 voxels tall, on a 16x40x16 grid.
+void build_column(Simulation& sim) {
+    sim.world().fill(6, 0, 6, 8, 29, 8, MAT_CONCRETE);
+    sim.structure_changed();
+    sim.tuning().solveTolerance = 1e-6;
+}
+
+void test_load_conservation() {
+    Simulation sim(16, 40, 16);
+    build_column(sim);
+    int it = sim.solve();
+    const double count = 3 * 3 * 30;
+    const double expected = 2400.0 * 9.81 * count * kVox3;
+    const double w = sim.fem().total_weight(), r = sim.fem().ground_reaction_y();
+    std::printf("    iterations %d, weight %.3f N (expected %.3f), reaction %.3f N, converged %d\n", it, w, expected,
+                r, int(sim.fem().converged()));
+    CHECK(sim.fem().converged());
+    CHECK(rel_err(r, w) < 0.005);
+    CHECK(rel_err(w, expected) < 0.001);
+}
+
+void test_column_base_stress() {
+    Simulation sim(16, 40, 16);
+    build_column(sim);
+    sim.solve();
+    const auto s = sim.stress_at(7, 2, 7);
+    const double h = 3.0 - 2.5 * kVoxelSize;  // voxel centre to top of column
+    const double expected = 2400.0 * 9.81 * h;
+    std::printf("    s1 %.1f, s3 %.1f Pa, expected axial -%.1f Pa (ratio %.3f)\n", s.s1, s.s3, expected,
+                -s.s3 / expected);
+    CHECK(s.s3 < 0);
+    CHECK(rel_err(-s.s3, expected) < 0.15);
+}
+
+// Steel bar 3x3 voxels (0.3 m) x 40 long, embedded at x = 0..3 in a full-width pier of
+// material `pier`. Returns tip deflection / Euler-Bernoulli (L = 3.6 m from the pier face).
+double cantilever_ratio(uint8_t pier, const char* label) {
+    Simulation sim(48, 30, 16);
+    World& w = sim.world();
+    w.fill(0, 0, 0, 3, 22, 15, pier);
+    w.fill(0, 20, 6, 39, 22, 8, MAT_STEEL);
+    sim.structure_changed();
+    sim.tuning().solveTolerance = 1e-6;
+    int it = sim.solve(400000);
+    // Tip: average of the four nodes at the mid-height of the end face (x = 40).
+    double tip = 0;
+    for (int gy : {21, 22})
+        for (int gz : {7, 8}) tip += sim.fem().displacement(40, gy, gz)[1];
+    tip /= 4;
+    const double b = 0.3, hgt = 0.3, L = 3.6;
+    const double E = 200e9, I = b * hgt * hgt * hgt / 12;
+    const double q = 7850.0 * 9.81 * b * hgt;
+    const double theory = q * L * L * L * L / (8 * E * I);
+    const double ratio = -tip / theory;
+    std::printf("    %s pier: iterations %d, tip deflection %.4e m, Euler-Bernoulli %.4e m, ratio %.3f\n", label, it,
+                -tip, theory, ratio);
+    CHECK(sim.fem().converged());
+    return ratio;
+}
+
+void test_cantilever() {
+    // Briefed set-up: concrete pier. The pier (E = 30 GPa, 0.4 m deep) rotates under the bar's
+    // moment, so the tip drops far more than the beam formula says; informative only.
+    const double concrete = cantilever_ratio(MAT_CONCRETE, "concrete");
+    // Same bar fixed in a steel pier isolates the beam behaviour: this one is asserted.
+    const double steel = cantilever_ratio(MAT_STEEL, "steel");
+    CHECK(concrete > steel);
+    CHECK(steel > 0.5 && steel < 1.5);
+}
+
+void test_falling_block() {
+    Simulation sim(16, 40, 16);
+    World& w = sim.world();
+    w.fill(0, 0, 0, 15, 0, 15, MAT_CONCRETE);
+    w.fill(6, 20, 6, 8, 22, 8, MAT_CONCRETE);
+    sim.structure_changed();
+    sim.step(0.016);
+    std::printf("    after first step: fallingChunks %d\n", sim.stats().fallingChunks);
+    CHECK(sim.stats().fallingChunks == 1);
+    int steps = 1;
+    while (sim.stats().fallingChunks > 0 && steps < 500) {
+        sim.step(0.016);
+        ++steps;
+    }
+    for (int i = 0; i < 20; ++i) {  // let the structure settle
+        sim.step(0.016);
+        ++steps;
+    }
+    std::printf("    landed after %d steps (%.2f s), fallingChunks %d\n", steps, steps * 0.016,
+                sim.stats().fallingChunks);
+    CHECK(sim.stats().fallingChunks == 0);
+    CHECK(steps * 0.016 <= 3.2);
+    bool onSlab = true, oldGone = true;
+    for (int y = 1; y <= 3; ++y)
+        for (int z = 6; z <= 8; ++z)
+            for (int x = 6; x <= 8; ++x) onSlab = onSlab && sim.world().solid(x, y, z);
+    for (int y = 4; y < 40; ++y)
+        for (int z = 0; z < 16; ++z)
+            for (int x = 0; x < 16; ++x) oldGone = oldGone && !sim.world().solid(x, y, z);
+    CHECK(onSlab);
+    CHECK(oldGone);
+}
+
+// Two 2x2 concrete columns `span` voxels apart under a 2-thick slab; then one column is
+// removed and the slab left as a cantilever. Returns whether it collapsed (failed voxels
+// or falling chunks).
+bool support_removal(int span, bool expectCollapse) {
+    Simulation sim(span + 10, 30, 12);
+    World& w = sim.world();
+    w.fill(2, 0, 2, 3, 19, 3, MAT_CONCRETE);
+    w.fill(2 + span, 0, 2, 3 + span, 19, 3, MAT_CONCRETE);
+    w.fill(2, 20, 2, 3 + span, 21, 3, MAT_CONCRETE);
+    sim.structure_changed();
+    solve_by_step(sim);
+    const float u0 = sim.stats().maxUtilization;
+    std::printf("    span %d intact: max utilization %.3f, overstressed %d, iterations %d\n", span, u0,
+                sim.stats().overstressed, sim.stats().lastSolveIterations);
+    CHECK(u0 < 1.f);
+
+    w.fill(2 + span, 0, 2, 3 + span, 19, 3, MAT_AIR);
+    sim.structure_changed();
+    float maxU = 0;
+    bool collapsed = false;
+    int steps = 0;
+    const auto t0 = Clock::now();
+    for (; steps < 400 && ms_since(t0) < 60000; ++steps) {
+        sim.step(0.05);
+        maxU = std::max(maxU, sim.stats().maxUtilization);
+        if (sim.stats().failedVoxels > 0 || sim.stats().fallingChunks > 0) {
+            collapsed = true;
+            break;
+        }
+    }
+    std::printf("    span %d after removal: collapsed %d at step %d, failedVoxels %d, fallingChunks %d, "
+                "max utilization seen %.3f (%.0f ms)\n",
+                span, int(collapsed), steps, sim.stats().failedVoxels, sim.stats().fallingChunks, maxU,
+                ms_since(t0));
+    if (expectCollapse) CHECK(collapsed);
+    return collapsed;
+}
+
+void test_support_removal() {
+    // As briefed (30 voxels): informative only. Element-centre stress is about half the
+    // surface stress, so this cantilever stays under the tensile strength.
+    support_removal(30, false);
+    // A longer cantilever (stress grows with length squared) is expected to fail.
+    support_removal(50, true);
+}
+
+void test_damage_tool() {
+    Simulation sim(16, 20, 16);
+    sim.world().fill(2, 0, 7, 13, 9, 8, MAT_CONCRETE);
+    sim.structure_changed();
+    sim.step(0.016);
+    const size_t before = sim.stats().solidVoxels;
+    // Centred on voxel (7,5,7). Amount 1.0 leaves that voxel at 0.99999994 (float falloff), not failed, so use 1.5.
+    sim.damage_sphere(0.75f, 0.55f, 0.75f, 0.35f, 1.5f);
+    sim.step(0.016);
+    const size_t after = sim.stats().solidVoxels;
+    float maxDmg = 0;
+    for (float d : sim.world().damage) maxDmg = std::max(maxDmg, d);
+    std::printf("    max damage left %.6f\n", maxDmg);
+    std::printf("    solidVoxels %zu -> %zu, failedVoxels %d\n", before, after, sim.stats().failedVoxels);
+    CHECK(before == 12 * 10 * 2);
+    CHECK(after < before);
+    CHECK(sim.stats().failedVoxels > 0);
+}
+
+void test_m1_room() {
+    Simulation sim(128, 48, 128);
+    build_m1_room(sim.world());
+    sim.structure_changed();
+    const auto t0 = Clock::now();
+    solve_by_step(sim);
+    const double ms = ms_since(t0);
+    const double w = sim.fem().total_weight(), r = sim.fem().ground_reaction_y();
+    std::printf("    elements %zu, nodes %zu, iterations %d, solve %.0f ms (reported %.0f ms), residual %.2e\n",
+                sim.stats().elements, sim.stats().nodes, sim.stats().lastSolveIterations, ms,
+                sim.stats().lastFullSolveMs, sim.stats().relativeResidual);
+    std::printf("    max utilization %.3f, overstressed %d, fallingChunks %d, weight %.0f N, reaction %.0f N\n",
+                sim.stats().maxUtilization, sim.stats().overstressed, sim.stats().fallingChunks, w, r);
+    CHECK(sim.stats().converged);
+    CHECK(sim.stats().maxUtilization < 1.f);
+    CHECK(sim.stats().overstressed == 0);
+    CHECK(rel_err(r, w) < 0.005);
+}
+
+struct Test {
+    const char* name;
+    std::function<void()> fn;
+};
+
+}  // namespace
+
+int main() {
+    const std::vector<Test> tests = {
+        {"1 load conservation", test_load_conservation},
+        {"2 column base stress", test_column_base_stress},
+        {"3 cantilever deflection", test_cantilever},
+        {"4 floating block falls and lands", test_falling_block},
+        {"5 removing support collapses", test_support_removal},
+        {"6 damage tool removes voxels", test_damage_tool},
+        {"7 M1 room is stable", test_m1_room},
+    };
+    int failed = 0;
+    for (const Test& t : tests) {
+        std::printf("[ RUN  ] %s\n", t.name);
+        g_failures = 0;
+        const auto t0 = Clock::now();
+        t.fn();
+        const bool ok = g_failures == 0;
+        std::printf("[ %s ] %s (%.0f ms)\n", ok ? " PASS" : " FAIL", t.name, ms_since(t0));
+        if (!ok) ++failed;
+    }
+    std::printf("%d of %zu tests failed\n", failed, tests.size());
+    return failed ? 1 : 0;
+}

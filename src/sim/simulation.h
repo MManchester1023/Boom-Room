@@ -1,0 +1,128 @@
+#pragma once
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "core/thread_pool.h"
+#include "sim/fem.h"
+#include "sim/world.h"
+
+// Destruction simulation for M1: load paths (FemSolver), damage, failure and collapse.
+//
+// Each tick: apply queued edits, move falling chunks, rebuild the mesh if the structure
+// changed, run conjugate-gradient iterations within a time budget, and once the solve has
+// converged, check every voxel's stress against its strength. Overloaded voxels fail and are
+// removed together, and the load they carried moves to their neighbours on the next solve.
+// Damage (health) comes from the damage tool: it lowers stiffness and effective strength. Pieces no longer connected to the ground fall as a block and
+// rest where they land.
+//
+// Runs on its own thread (start/stop) or synchronously through step() for tests.
+class Simulation {
+public:
+    struct Tuning {
+        double solveTolerance = 1e-4;   // relative CG residual counted as converged
+        double tickBudgetMs = 8.0;      // CG time per tick on the sim thread
+        int maxSolveIterations = 400;   // after this many CG iterations, check stress anyway (guess)
+    };
+
+    struct Stats {
+        size_t elements = 0, nodes = 0, solidVoxels = 0;
+        int lastSolveIterations = 0;    // iterations of the last completed solve
+        int iterationsThisSolve = 0;
+        double relativeResidual = 0;
+        bool converged = false;
+        double solveMs = 0;             // CG time in the last tick
+        double tickMs = 0;              // whole tick
+        double lastFullSolveMs = 0;     // wall time of the last solve from restart to converged
+        int fallingChunks = 0;
+        int failedVoxels = 0;           // removed by failure since reset
+        int overstressed = 0;           // voxels with utilization >= 1 at last check
+        int stressChecks = 0;           // since reset
+        long long totalIterations = 0;  // since reset
+        float maxUtilization = 0;
+    };
+
+    // Per-voxel values the renderer and readouts need, published by the sim thread.
+    struct Snapshot {
+        uint64_t version = 0, voxelVersion = 0, stressVersion = 0;
+        int nx = 0, ny = 0, nz = 0;
+        std::vector<uint32_t> voxels;   // RGBA8: material, damage*255, utilization*127.5 (0..2), flags
+        std::vector<float> s1, s3, util;  // stress readouts per voxel (Pa, Pa, -)
+        Stats stats;
+    };
+    static constexpr uint32_t kFlagFalling = 1;
+
+    Simulation(int nx, int ny, int nz);
+    ~Simulation();
+
+    // --- threaded use ---
+    void start();
+    void stop();
+    // Brings `out` up to date: stats always, voxel and stress arrays only when they changed.
+    // Returns true if anything changed. Thread-safe.
+    bool fetch(Snapshot& out);
+    // Queued edits, applied at the start of the next tick. Thread-safe.
+    void damage_sphere(float cx, float cy, float cz, float radius, float amount);
+    void reset_room();
+
+    // --- synchronous use (tests); do not mix with start() ---
+    World& world() { return world_; }
+    // Call after editing world() directly.
+    void structure_changed() { topologyDirty_ = true; }
+    void step(double dt);
+    // Solves the current structure to convergence (no damage step). Returns iterations.
+    int solve(int maxIters = 200000);
+    const FemSolver& fem() const { return fem_; }
+    // Stress readout of a voxel after the last stress check (zero if not in the mesh).
+    FemSolver::ElementStress stress_at(int x, int y, int z) const;
+    const Stats& stats() const { return stats_; }
+    Tuning& tuning() { return tuning_; }
+
+private:
+    struct Chunk {
+        int32_t id;
+        std::vector<size_t> voxels;
+        float vy = 0;       // m/s, negative = down
+        float fall = 0;     // distance fallen since the last whole-voxel move, m
+    };
+
+    void thread_main();
+    void apply_edits();
+    void update_chunks(double dt);
+    void rebuild_topology();
+    void check_stress();
+    bool solve_done() const { return fem_.converged() || stats_.iterationsThisSolve >= tuning_.maxSolveIterations; }
+    void publish();
+    void fail_voxel(size_t v);
+
+    World world_;
+    FemSolver fem_;
+    ThreadPool pool_;
+    Tuning tuning_;
+    Stats stats_;
+
+    std::vector<Chunk> chunks_;
+    int32_t nextChunkId_ = 0;
+    bool topologyDirty_ = true, stiffnessDirty_ = false, stressChecked_ = false;
+    bool solving_ = false;
+    double solveWallMs_ = 0;
+    std::vector<FemSolver::ElementStress> elemStress_;
+    std::vector<float> s1_, s3_, util_;
+    bool voxelsChanged_ = true, stressChanged_ = true;
+
+    struct Edit {
+        enum Kind { Damage, Reset } kind;
+        float x, y, z, r, amount;
+    };
+    std::mutex editMu_;
+    std::vector<Edit> edits_;
+
+    std::mutex pubMu_;
+    Snapshot pub_;
+    std::thread thread_;
+    std::atomic<bool> running_{false};
+};

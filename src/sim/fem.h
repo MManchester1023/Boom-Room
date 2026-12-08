@@ -1,0 +1,109 @@
+#pragma once
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "sim/world.h"
+
+class ThreadPool;
+
+// Linear-elastic finite elements on the voxel grid: every solid, grounded voxel is an
+// 8-node hexahedron; neighbouring voxels share corner nodes, so the structure is one
+// continuous body. Nodes on the ground plane (y = 0) are fixed. Self-weight is the load.
+// Solved matrix-free with conjugate gradients preconditioned by a geometric multigrid
+// V-cycle (Jacobi smoothing), warm-started from the last solution so a local change only
+// needs a short re-solve.
+//
+// This is the load-path system of design.md §5.2: load reaches the ground through the
+// stiffness of the structure, so beams, cantilevers and arches carry load sideways,
+// and a voxel fails when its stress exceeds its material's strength.
+class FemSolver {
+public:
+    struct ElementStress {
+        float s1, s3;         // largest and smallest principal stress, Pa (tension +)
+        float vonMises;       // Pa
+        float utilization;    // effective stress / strength; >= 1 means failing
+    };
+
+    FemSolver();
+
+    // Rebuilds the mesh from the voxels flagged in `active` (per voxel, nonzero = in).
+    // Keeps the previous displacements as the starting guess.
+    void build(const World& w, const std::vector<uint8_t>& active);
+    // Re-reads per-voxel damage (stiffness scale) without changing the mesh.
+    void update_stiffness(const World& w);
+    // Restarts conjugate gradients from the current displacements.
+    void restart(ThreadPool& pool);
+    // Runs up to maxIters iterations; stops early once the relative residual is below tol.
+    int iterate(int maxIters, double tol, ThreadPool& pool);
+
+    bool converged() const { return converged_; }
+    double relative_residual() const { return relRes_; }
+    size_t element_count() const { return elemVoxel_.size(); }
+    size_t node_count() const { return levels_.empty() ? 0 : levels_[0].nodeGrid.size(); }
+    size_t level_count() const { return levels_.size(); }
+    bool empty() const { return elemVoxel_.empty(); }
+
+    // Stress at each element centre, in element order; voxel index via element_voxel().
+    void compute_stress(const World& w, std::vector<ElementStress>& out, ThreadPool& pool) const;
+    int32_t element_voxel(size_t e) const { return elemVoxel_[e]; }
+
+    // Displacement (m) of the grid node at corner (gx, gy, gz); zero if not in the mesh.
+    std::array<double, 3> displacement(int gx, int gy, int gz) const;
+    // Sum of the vertical ground reactions (N); equals the total weight when converged.
+    double ground_reaction_y() const;
+    double total_weight() const { return totalWeight_; }
+
+private:
+    // One level of the multigrid hierarchy. Level 0 is the voxel mesh; each coarser level
+    // merges 2x2x2 cells into one element with the children's averaged stiffness.
+    struct Level {
+        int gnx = 0, gny = 0, gnz = 0;                  // grid node dimensions
+        std::vector<int32_t> nodeOfGrid;                // grid node -> compact node, -1 if none
+        std::vector<int32_t> nodeGrid;                  // compact node -> grid node
+        std::vector<std::array<int32_t, 8>> nodeSlots;  // element touching node as local corner l
+        std::vector<uint8_t> fixed;
+        std::vector<std::array<int32_t, 3>> elemCell;
+        std::vector<std::array<int32_t, 8>> elemNodes;
+        std::vector<uint8_t> elemKe;                    // index into ke_
+        std::vector<double> elemScale;                  // E * h_level * (1 - damage), averaged on coarse levels
+        std::vector<int32_t> elemParent;                // element on the next coarser level
+        mutable std::vector<double> elemOut;            // matvec scratch, 24 per element
+        std::vector<double> diagInv;
+        // Prolongation from the next coarser level: per node, up to 8 (coarse node, weight).
+        std::vector<std::array<int32_t, 8>> pNode;
+        std::vector<std::array<float, 8>> pW;
+        // Restriction (transpose of the coarser level's prolongation), gathered per node.
+        std::vector<int32_t> rStart, rFine;
+        std::vector<float> rW;
+        std::vector<double> x, b, r;
+        size_t grid_node(int gx, int gy, int gz) const { return size_t(gx) + size_t(gnx) * (size_t(gy) + size_t(gny) * gz); }
+    };
+
+    void add_element(Level& L, int x, int y, int z, uint8_t ke);
+    void finish_level(Level& L);
+    void build_coarse(size_t fine);
+    void update_diag(Level& L);
+    void matvec(const Level& L, const std::vector<double>& in, std::vector<double>& out, bool fixedRows,
+                ThreadPool* pool, double* dotWithIn) const;
+    void residual(Level& L, ThreadPool& pool);           // L.r = L.b - A L.x
+    void smooth(Level& L, int sweeps, bool zeroStart, ThreadPool& pool);
+    void vcycle(size_t l, ThreadPool& pool);             // L.x ~= A^-1 L.b
+    void coarse_solve(Level& L, ThreadPool& pool);
+    void precondition(ThreadPool& pool);                 // z_ = M^-1 r_
+
+    // Unit element stiffness (E = 1, h = 1) per material (+ one averaged entry for coarse
+    // levels), and the centre strain matrix.
+    std::vector<std::array<double, 24 * 24>> ke_;
+    std::array<double, 6 * 24> bc_{};
+
+    std::vector<Level> levels_;
+    std::vector<float> uGrid_;                  // warm-start store, 3 per level-0 grid node
+
+    std::vector<int32_t> elemVoxel_;
+    std::vector<uint8_t> elemMat_;
+
+    std::vector<double> f_, u_, r_, z_, p_, ap_;
+    double rz_ = 0, fNorm_ = 0, relRes_ = 1, totalWeight_ = 0;
+    bool converged_ = false;
+};

@@ -1,0 +1,237 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Voxel ray marcher: one ray per pixel through the voxel grid (3D DDA), with sun shadows,
+// face ambient occlusion, see-through glass and procedural crack lines on damaged voxels.
+// Lab mode draws flat, unlit colour maps (load, health, material) instead (design.md §16.3).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba8) uniform writeonly image2D outImage;
+layout(binding = 1, rgba8ui) uniform readonly uimage3D voxels;
+
+#include "common.glsl"
+
+layout(push_constant) uniform PC {
+    vec4 camPos;    // voxel units; w = tan(fov/2)
+    vec4 camFwd;    // w = aspect
+    vec4 camRight;  // w = time (s)
+    vec4 camUp;     // w = brush radius (voxels)
+    ivec4 grid;     // nx, ny, nz, mode (0 art, 1 lab)
+    ivec4 hover;    // voxel x, y, z, valid
+    ivec4 view;     // x: lab view (0 load, 1 health, 2 material)
+    vec4 sunDir;    // towards the sun
+} pc;
+
+struct Hit {
+    float t;
+    ivec3 cell;
+    ivec3 normal;
+    uvec4 v;
+    bool ground;
+};
+
+uvec4 voxel_at(ivec3 c) { return imageLoad(voxels, c); }
+
+// Marches from ro along rd. Glass is see-through when passGlass is set: its tint is
+// multiplied into `transmit` and the surface colour of the first pane into glassHit.
+bool trace(vec3 ro, vec3 rd, bool passGlass, out Hit h, inout vec3 transmit, inout int glassCount, out Hit glassHit) {
+    h.ground = false;
+    h.t = 1e30;
+    glassHit.t = -1.0;
+    vec3 gridMax = vec3(pc.grid.xyz);
+    vec3 inv = 1.0 / rd;
+    vec3 t0 = (vec3(0.0) - ro) * inv, t1 = (gridMax - ro) * inv;
+    vec3 tmin = min(t0, t1), tmax = max(t0, t1);
+    float tNear = max(max(tmin.x, tmin.y), tmin.z);
+    float tFar = min(min(tmax.x, tmax.y), tmax.z);
+    float groundT = rd.y < 0.0 ? -ro.y / rd.y : 1e30;
+    if (tFar >= max(tNear, 0.0)) {
+        float tStart = max(tNear, 0.0);
+        vec3 p = ro + rd * (tStart + 1e-4);
+        ivec3 cell = clamp(ivec3(floor(p)), ivec3(0), pc.grid.xyz - 1);
+        ivec3 stp = ivec3(sign(rd));
+        vec3 tDelta = abs(inv);
+        vec3 tNext = (vec3(cell) + vec3(greaterThan(stp, ivec3(0))) - ro) * inv;
+        ivec3 n = ivec3(0);
+        if (tNear > 0.0) {
+            if (tmin.x >= tmin.y && tmin.x >= tmin.z) n = ivec3(-stp.x, 0, 0);
+            else if (tmin.y >= tmin.z) n = ivec3(0, -stp.y, 0);
+            else n = ivec3(0, 0, -stp.z);
+        }
+        float t = tStart;
+        bool inGlass = false;
+        int maxSteps = pc.grid.x + pc.grid.y + pc.grid.z;
+        for (int i = 0; i < maxSteps; ++i) {
+            uvec4 v = voxel_at(cell);
+            if (v.r != MAT_AIR) {
+                bool glass = v.r == MAT_GLASS && passGlass;
+                if (!glass) {
+                    h.t = t; h.cell = cell; h.normal = n; h.v = v;
+                    return true;
+                }
+                if (!inGlass) {
+                    if (glassHit.t < 0.0) { glassHit.t = t; glassHit.cell = cell; glassHit.normal = n; glassHit.v = v; }
+                    transmit *= vec3(0.80, 0.90, 0.87);
+                    glassCount++;
+                }
+                inGlass = true;
+            } else {
+                inGlass = false;
+            }
+            if (tNext.x < tNext.y && tNext.x < tNext.z) {
+                t = tNext.x; tNext.x += tDelta.x; cell.x += stp.x; n = ivec3(-stp.x, 0, 0);
+            } else if (tNext.y < tNext.z) {
+                t = tNext.y; tNext.y += tDelta.y; cell.y += stp.y; n = ivec3(0, -stp.y, 0);
+            } else {
+                t = tNext.z; tNext.z += tDelta.z; cell.z += stp.z; n = ivec3(0, 0, -stp.z);
+            }
+            if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, pc.grid.xyz))) break;
+        }
+    }
+    if (groundT > 0.0 && groundT < 1e29) {
+        h.t = groundT; h.ground = true; h.normal = ivec3(0, 1, 0);
+        h.cell = ivec3(floor(ro + rd * groundT));
+        return true;
+    }
+    return false;
+}
+
+bool occupied(ivec3 c) {
+    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, pc.grid.xyz))) return false;
+    return voxel_at(c).r != MAT_AIR;
+}
+
+// Face position in [0,1]^2 and the two tangent axes of a face.
+void face_frame(ivec3 n, vec3 p, ivec3 cell, out vec2 uv, out ivec3 t1, out ivec3 t2) {
+    vec3 f = p - vec3(cell);
+    if (n.x != 0) { uv = f.zy; t1 = ivec3(0, 0, 1); t2 = ivec3(0, 1, 0); }
+    else if (n.y != 0) { uv = f.xz; t1 = ivec3(1, 0, 0); t2 = ivec3(0, 0, 1); }
+    else { uv = f.xy; t1 = ivec3(1, 0, 0); t2 = ivec3(0, 1, 0); }
+    uv = clamp(uv, 0.0, 1.0);
+}
+
+float face_ao(ivec3 cell, ivec3 n, vec2 uv, ivec3 t1, ivec3 t2) {
+    ivec3 f = cell + n;
+    float occ = 0.0;
+    for (int a = -1; a <= 1; ++a)
+        for (int b = -1; b <= 1; ++b) {
+            if (a == 0 && b == 0) continue;
+            if (!occupied(f + t1 * a + t2 * b)) continue;
+            vec2 edge = vec2(a < 0 ? uv.x : 1.0 - uv.x, b < 0 ? uv.y : 1.0 - uv.y);
+            float d = (a != 0 && b != 0) ? length(edge) : (a != 0 ? edge.x : edge.y);
+            float w = (a != 0 && b != 0) ? 0.5 : 1.0;
+            occ += w * (1.0 - smoothstep(0.0, 0.7, d));
+        }
+    return clamp(1.0 - 0.22 * occ, 0.35, 1.0);
+}
+
+vec3 sky(vec3 rd) {
+    float k = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+    return pc.grid.w == 1 ? vec3(0.08, 0.08, 0.09) : mix(vec3(0.62, 0.63, 0.64), vec3(0.78, 0.79, 0.80), k);
+}
+
+vec3 shade_art(Hit h, vec3 ro, vec3 rd) {
+    vec3 p = ro + rd * h.t;
+    vec3 n = vec3(h.normal);
+    vec3 sun = normalize(pc.sunDir.xyz);
+    // Sun shadow (glass lets some light through).
+    vec3 transmit = vec3(1.0);
+    int gc = 0;
+    Hit sh, gh;
+    float ndl = max(dot(n, sun), 0.0);
+    vec3 light = vec3(0.0);
+    if (ndl > 0.0) {
+        bool blocked = trace(p + n * 1e-3, sun, true, sh, transmit, gc, gh) && !sh.ground;
+        light = blocked ? vec3(0.0) : transmit;
+    }
+    vec3 albedo;
+    float ao = 1.0;
+    if (h.ground) {
+        albedo = vec3(0.30, 0.31, 0.28) * (0.92 + 0.08 * hash3(ivec3(floor(p.xz * 0.5), 7).xzy));
+        // Contact darkening near the slab and walls.
+        ivec3 c = ivec3(floor(p.x), 0, floor(p.z));
+        float occ = 0.0;
+        for (int a = -1; a <= 1; ++a)
+            for (int b = -1; b <= 1; ++b) occ += occupied(c + ivec3(a, 0, b)) ? 1.0 : 0.0;
+        ao = 1.0 - 0.05 * occ;
+    } else {
+        uint m = h.v.r;
+        albedo = material_color(m);
+        // Per-voxel and sub-voxel noise so materials read as textured, not flat.
+        float amp = m == MAT_CONCRETE ? 0.10 : (m == MAT_WOOD ? 0.12 : 0.05);
+        float nv = hash3(h.cell) - 0.5;
+        float ns = hash3(ivec3(floor(p * 4.0))) - 0.5;
+        albedo *= 1.0 + amp * nv + amp * 0.6 * ns;
+        if (m == MAT_WOOD) albedo *= 0.93 + 0.07 * sin((p.x + 0.3 * sin(p.z * 0.7)) * 9.0);
+        vec2 uv; ivec3 t1, t2;
+        face_frame(h.normal, p, h.cell, uv, t1, t2);
+        ao = face_ao(h.cell, h.normal, uv, t1, t2);
+        // Cracks: lines along Worley cell borders, wider as damage rises (design.md §5.1).
+        float dmg = float(h.v.g) / 255.0;
+        if (dmg > 0.15) {
+            float w = mix(0.04, 0.22, (dmg - 0.15) / 0.85);
+            float e = worley_edge(p * 1.6 + vec3(h.cell.x * 0.0));
+            float crack = 1.0 - smoothstep(w * 0.5, w, e);
+            albedo *= 1.0 - 0.85 * crack;
+            albedo *= 1.0 - 0.25 * smoothstep(0.6, 1.0, dmg);
+        }
+        // Hover and brush preview.
+        if (pc.hover.w != 0) {
+            if (h.cell == pc.hover.xyz) {
+                float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+                if (edge < 0.08) return vec3(1.0);
+            }
+            if (distance(vec3(h.cell), vec3(pc.hover.xyz)) <= pc.camUp.w) albedo = mix(albedo, vec3(1.0, 1.0, 0.6), 0.18);
+        }
+    }
+    vec3 skyAmb = mix(vec3(0.30, 0.30, 0.31), vec3(0.42, 0.43, 0.45), n.y * 0.5 + 0.5);
+    vec3 col = albedo * (vec3(2.4, 2.3, 2.1) * ndl * light + skyAmb * ao);
+    // Distance haze.
+    float fog = 1.0 - exp(-h.t * 0.0012);
+    return mix(col, sky(rd), fog);
+}
+
+vec3 shade_lab(Hit h, vec3 ro, vec3 rd) {
+    vec3 p = ro + rd * h.t;
+    if (h.ground) return vec3(0.16, 0.16, 0.17);
+    vec2 uv; ivec3 t1, t2;
+    face_frame(h.normal, p, h.cell, uv, t1, t2);
+    vec3 col;
+    if (pc.view.x == 0) col = load_ramp(float(h.v.b) / 127.5);
+    else if (pc.view.x == 1) col = health_ramp(1.0 - float(h.v.g) / 255.0);
+    else col = material_id_color(h.v.r);
+    // Voxel edges and a fixed per-face-direction tint keep the shape readable without lighting.
+    float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    col *= edge < 0.06 ? 0.75 : 1.0;
+    col *= h.normal.y != 0 ? 1.0 : (h.normal.x != 0 ? 0.88 : 0.80);
+    if (pc.hover.w != 0 && h.cell == pc.hover.xyz && edge < 0.1) col = vec3(1.0);
+    return col;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outImage);
+    if (px.x >= size.x || px.y >= size.y) return;
+    vec2 ndc = (vec2(px) + 0.5) / vec2(size) * 2.0 - 1.0;
+    vec3 rd = normalize(pc.camFwd.xyz + ndc.x * pc.camPos.w * pc.camFwd.w * pc.camRight.xyz - ndc.y * pc.camPos.w * pc.camUp.xyz);
+    vec3 ro = pc.camPos.xyz;
+    bool lab = pc.grid.w == 1;
+
+    Hit h, gh;
+    vec3 transmit = vec3(1.0);
+    int gc = 0;
+    vec3 col;
+    bool hit = trace(ro, rd, !lab, h, transmit, gc, gh);
+    if (lab) {
+        col = hit ? shade_lab(h, ro, rd) : sky(rd);
+    } else {
+        col = hit ? shade_art(h, ro, rd) : sky(rd);
+        if (gc > 0) {
+            // Glass: tinted view through it plus a faint lit surface.
+            vec3 surf = shade_art(gh, ro, rd);
+            col = col * transmit + surf * 0.18;
+        }
+        col = col / (1.0 + col * 0.25);       // soft highlight roll-off
+        col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
+    }
+    imageStore(outImage, px, vec4(col, 1.0));
+}
