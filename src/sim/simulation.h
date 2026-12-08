@@ -4,11 +4,13 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include "core/thread_pool.h"
 #include "sim/fem.h"
+#include "sim/gpu_fem.h"
 #include "sim/world.h"
 
 // Destruction simulation for M1: load paths (FemSolver), damage, failure and collapse.
@@ -52,6 +54,7 @@ public:
         long long totalIterations = 0;  // since reset
         float maxUtilization = 0;
         int earlyChecks = 0;            // stress checks made early by the stable-set rule, since reset
+        bool gpuSolve = false;          // the current mesh is solved on the GPU
     };
 
     // Per-voxel values the renderer and readouts need, published by the sim thread.
@@ -88,6 +91,9 @@ public:
     // Stress readout of a voxel after the last stress check (zero if not in the mesh).
     FemSolver::ElementStress stress_at(int x, int y, int z) const;
     const Stats& stats() const { return stats_; }
+    // GPU used for the load-path solve ("" when the CPU solver is used, see gpu_note()).
+    const std::string& gpu_name() const { return gpu_ ? gpu_->device_name() : gpuNote_; }
+    bool has_gpu() const { return gpu_ != nullptr; }
     Tuning& tuning() { return tuning_; }
 
 private:
@@ -113,6 +119,8 @@ private:
     void fail_voxel(size_t v);
 
     World world_;
+    std::unique_ptr<GpuFem> gpu_;
+    std::string gpuNote_;
     FemSolver fem_;
     ThreadPool pool_;
     Tuning tuning_;

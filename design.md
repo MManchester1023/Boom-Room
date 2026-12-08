@@ -348,11 +348,12 @@ Tolerances and expected values will be set during prototyping.
 - **Window and input:** SDL3.
 - **Lab overlay UI:** Dear ImGui.
 - **GPU memory:** Vulkan Memory Allocator (VMA).
-- **Simulation:** Plain C++ on a worker-thread pool, separate from the render thread (Section 13.2).
+- **Simulation:** Plain C++ on a worker-thread pool, separate from the render thread (Section 13.2). Exception: the load-path solve (the conjugate-gradient iterations of the voxel FEM) runs on the GPU as Vulkan compute on its own device queue, with the C++ solver as the fallback when no suitable GPU is found. The mesh and multigrid setup, stress checks, failure and falling pieces stay on the CPU. (Changed 2026-12-08 with Mat's yes, STATUS #10.)
 - **Offline tools:** Python with numpy for validation analysis, and later for surrogate model training (Section 8).
 - Third-party libraries are listed in CREDITS.md with their licences.
 
 ### 13.6 Open Questions
+- Note for the question below (2026-12-08): the GPU load-path solve uses 32-bit float math whose last digits can differ between GPUs and drivers, so an exact replay would have to record failure events rather than re-run the solve.
 - (On hold) Must shared scenarios replay identically on every machine, or is a close match enough? Exact replay requires deterministic simulation, and Section 2 currently places cross-machine determinism out of scope. This needs a decision before the scenario recorder is built.
 
 ---

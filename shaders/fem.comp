@@ -1,0 +1,430 @@
+#version 460
+// Load-path solve on the GPU (design.md §13.5): the conjugate-gradient iterations of
+// FemSolver, preconditioned by the same multigrid V-cycle. Mixed precision: the CG
+// vectors, the level-0 product A p and all sums are 64-bit (K u cancels about 1e4 to 1, so
+// floats there drift); the V-cycle, which only has to be a rough inverse, is 32-bit.
+// One file, several kernels: KERNEL selects which one this build of the shader is.
+// All data lives in one storage buffer (the arena), seen as floats and as ints; push
+// constants carry the word offsets of the arrays a dispatch uses.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float64 : require
+
+#define K_ELEM 1
+#define K_GATHER 2
+#define K_INIT 3
+#define K_RESTRICT 4
+#define K_PROLONG 5
+#define K_COARSE 6
+#define K_CGUPDATE 7
+#define K_REDUCE 8
+#define K_DOT 9
+#define K_PUPDATE 10
+
+#if KERNEL == K_COARSE
+layout(local_size_x = 1024) in;
+#else
+layout(local_size_x = 256) in;
+#endif
+
+layout(std430, set = 0, binding = 0) buffer ArenaF { float F[]; };
+layout(std430, set = 0, binding = 1) buffer ArenaI { int I[]; };
+layout(std430, set = 0, binding = 2) buffer ArenaD { double D[]; };  // index = word offset / 2
+
+layout(push_constant) uniform PC {
+    uint n;        // items (elements, nodes, dofs or partials)
+    uint mode;
+    uint np;       // partial sums to reduce
+    uint flags;    // bit 0: level-0 b is the CG residual (doubles)
+    int o[16];     // word offsets into the arena
+    float c[8];    // constants
+} pc;
+
+// Scalars at the start of the arena (must match gpu_fem.cpp): doubles D[0..5], ints at
+// words 12 and 13; partial sums (doubles) from word 64, two rows of PMAX.
+const int S_RZ = 0, S_PAP = 1, S_RR = 2, S_RZOLD = 3, S_BETA = 4, S_TOL2F2 = 5;
+const int S_DONE = 12, S_ITS = 13;
+const int P0 = 32;
+const int PMAX = 4096;
+int dw(int wordOffset) { return wordOffset >> 1; }
+
+shared float red[64];
+
+// Sum over the workgroup; every invocation gets the total.
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    barrier();
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float s = 0;
+    for (uint k = 0; k < gl_NumSubgroups; ++k) s += red[k];
+    return s;
+}
+vec2 wg_sum2(vec2 v) {
+    v = subgroupAdd(v);
+    barrier();
+    if (subgroupElect()) { red[2 * gl_SubgroupID] = v.x; red[2 * gl_SubgroupID + 1] = v.y; }
+    barrier();
+    vec2 s = vec2(0);
+    for (uint k = 0; k < gl_NumSubgroups; ++k) s += vec2(red[2 * k], red[2 * k + 1]);
+    return s;
+}
+bool done() { return I[S_DONE] != 0; }
+
+#if KERNEL != K_COARSE
+// Sum of doubles over a 256-invocation workgroup (a tree, so no double subgroup ops needed).
+shared f64vec2 tr[256];
+f64vec2 wg_sumd2(f64vec2 v) {
+    const uint t = gl_LocalInvocationID.x;
+    tr[t] = v;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (t < s) tr[t] += tr[t + s];
+        barrier();
+    }
+    return tr[0];
+}
+#endif
+
+#if KERNEL == K_ELEM
+// y_e = K_e u_e per element into the element scratch (24 values per element).
+// o: 0 elemNodes(8), 1 info (dense block offset, or -1 - material), 2 scale, 3 Ke table,
+//    4 input vector, 5 element scratch. mode 1: all in doubles (level 0 only, no dense blocks).
+void main() {
+    if (done()) return;
+    const uint e = gl_GlobalInvocationID.x;
+    if (e >= pc.n) return;
+    if (pc.mode == 1) {
+        double ue[24];
+        for (int m = 0; m < 8; ++m) {
+            const int nd = dw(pc.o[4]) + I[pc.o[0] + int(e) * 8 + m] * 3;
+            ue[3 * m] = D[nd]; ue[3 * m + 1] = D[nd + 1]; ue[3 * m + 2] = D[nd + 2];
+        }
+        const int k = dw(pc.o[3]) + (-1 - I[pc.o[1] + int(e)]) * 576;
+        double y[24];
+        for (int r = 0; r < 24; ++r) y[r] = 0;
+        for (int c = 0; c < 24; ++c) {
+            const double uc = ue[c];
+            const int kc = k + c * 24;
+            for (int r = 0; r < 24; ++r) y[r] += D[kc + r] * uc;
+        }
+        const double s = D[dw(pc.o[2]) + int(e)];
+        const int ob = dw(pc.o[5]) + int(e) * 24;
+        for (int r = 0; r < 24; ++r) D[ob + r] = s * y[r];
+        return;
+    }
+    float ue[24];
+    for (int m = 0; m < 8; ++m) {
+        const int nd = I[pc.o[0] + int(e) * 8 + m] * 3 + pc.o[4];
+        ue[3 * m] = F[nd]; ue[3 * m + 1] = F[nd + 1]; ue[3 * m + 2] = F[nd + 2];
+    }
+    const int info = I[pc.o[1] + int(e)];
+    int k;
+    float s;
+    if (info >= 0) { k = info; s = 1.0; }
+    else { k = pc.o[3] + (-1 - info) * 576; s = F[pc.o[2] + int(e)]; }
+    float y[24];
+    for (int r = 0; r < 24; ++r) y[r] = 0;
+    // Symmetric: column c of K times ue[c].
+    for (int c = 0; c < 24; ++c) {
+        const float uc = ue[c];
+        const int kc = k + c * 24;
+        for (int r = 0; r < 24; ++r) y[r] += F[kc + r] * uc;
+    }
+    const int ob = pc.o[5] + int(e) * 24;
+    for (int r = 0; r < 24; ++r) F[ob + r] = s * y[r];
+}
+#endif
+
+#if KERNEL == K_GATHER
+// Per node: t = sum of the element rows that touch it, then one of:
+// mode 0: out = t, partial dot(in, out)      mode 1: r -= t; d = c1 d + c2 Dinv r; x += d
+// mode 2: r -= t                              mode 3: r = b - t; d = Dinv r / theta; x += d
+// mode 4: r = b - t, partial dot(r, r)
+// Modes 0 and 4 are the level-0 CG products, all in doubles (scratch, out, in, b, r).
+// o: 0 nodeSlots(8), 1 element scratch, 2 fixed, 3 out, 4 in, 5 b, 6 r, 7 d, 8 x, 9 diagInv
+// c: 0 c1, 1 c2, 2 1/theta
+void main() {
+    if (done()) return;
+    const uint nd = gl_GlobalInvocationID.x;
+    if (pc.mode == 0 || pc.mode == 4) {
+        double dd = 0;
+        if (nd < pc.n) {
+            f64vec3 t = f64vec3(0);
+            const bool fx = I[pc.o[2] + int(nd)] != 0;
+            if (!fx)
+                for (int l = 0; l < 8; ++l) {
+                    const int el = I[pc.o[0] + int(nd) * 8 + l];
+                    if (el < 0) continue;
+                    const int y = dw(pc.o[1]) + el * 24 + 3 * l;
+                    t += f64vec3(D[y], D[y + 1], D[y + 2]);
+                }
+            const int i = int(nd) * 3;
+            for (int k = 0; k < 3; ++k) {
+                if (pc.mode == 0) {
+                    D[dw(pc.o[3]) + i + k] = t[k];
+                    dd += t[k] * D[dw(pc.o[4]) + i + k];
+                } else {
+                    const double r = fx ? 0.0 : D[dw(pc.o[5]) + i + k] - t[k];
+                    D[dw(pc.o[6]) + i + k] = r;
+                    dd += r * r;
+                }
+            }
+        }
+        const double s = wg_sumd2(f64vec2(dd, 0)).x;
+        if (gl_LocalInvocationID.x == 0) D[P0 + int(gl_WorkGroupID.x)] = s;
+        return;
+    }
+    if (nd < pc.n) {
+        vec3 t = vec3(0);
+        const bool fx = I[pc.o[2] + int(nd)] != 0;
+        if (!fx) {
+            for (int l = 0; l < 8; ++l) {
+                const int el = I[pc.o[0] + int(nd) * 8 + l];
+                if (el < 0) continue;
+                const int y = pc.o[1] + el * 24 + 3 * l;
+                t += vec3(F[y], F[y + 1], F[y + 2]);
+            }
+        }
+        const int i = int(nd) * 3;
+        if (pc.mode == 1) {
+            if (!fx) for (int k = 0; k < 3; ++k) {
+                const float r = F[pc.o[6] + i + k] - t[k];
+                F[pc.o[6] + i + k] = r;
+                const float d = pc.c[0] * F[pc.o[7] + i + k] + pc.c[1] * F[pc.o[9] + i + k] * r;
+                F[pc.o[7] + i + k] = d;
+                F[pc.o[8] + i + k] += d;
+            }
+        } else if (pc.mode == 2) {
+            if (!fx) for (int k = 0; k < 3; ++k) F[pc.o[6] + i + k] -= t[k];
+        } else if (pc.mode == 3) {
+            for (int k = 0; k < 3; ++k) {
+                const float b = (pc.flags & 1) != 0 ? float(D[dw(pc.o[5]) + i + k]) : F[pc.o[5] + i + k];
+                const float r = fx ? 0.0 : b - t[k];
+                F[pc.o[6] + i + k] = r;
+                const float d = F[pc.o[9] + i + k] * r * pc.c[2];
+                F[pc.o[7] + i + k] = d;
+                F[pc.o[8] + i + k] += d;
+            }
+        }
+    }
+}
+#endif
+
+#if KERNEL == K_INIT
+// Start of the level-0 pre-smoother from x = 0: r = b, d = Dinv b / theta, x = d.
+// b is the CG residual (doubles). o: 2 fixed, 5 b, 6 r, 7 d, 8 x, 9 diagInv; c: 2 1/theta
+void main() {
+    if (done()) return;
+    const uint nd = gl_GlobalInvocationID.x;
+    if (nd >= pc.n) return;
+    const bool fx = I[pc.o[2] + int(nd)] != 0;
+    const int i = int(nd) * 3;
+    for (int k = 0; k < 3; ++k) {
+        const float b = fx ? 0.0 : float(D[dw(pc.o[5]) + i + k]);
+        const float d = F[pc.o[9] + i + k] * b * pc.c[2];
+        F[pc.o[6] + i + k] = b;
+        F[pc.o[7] + i + k] = d;
+        F[pc.o[8] + i + k] = d;
+    }
+}
+#endif
+
+#if KERNEL == K_RESTRICT
+// Coarse right-hand side b_c = R r_f; mode 1 also starts the coarse pre-smoother.
+// o: 0 rStart, 1 rFine, 2 rW, 3 fine r, 4 coarse fixed, 5 coarse b, 6 coarse r, 7 coarse d,
+//    8 coarse x, 9 coarse diagInv; c: 2 1/theta
+void main() {
+    if (done()) return;
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.n) return;
+    vec3 s = vec3(0);
+    const int b = I[pc.o[0] + int(c)], e = I[pc.o[0] + int(c) + 1];
+    for (int k = b; k < e; ++k) {
+        const int f = pc.o[3] + I[pc.o[1] + k] * 3;
+        s += F[pc.o[2] + k] * vec3(F[f], F[f + 1], F[f + 2]);
+    }
+    if (I[pc.o[4] + int(c)] != 0) s = vec3(0);
+    const int i = int(c) * 3;
+    for (int k = 0; k < 3; ++k) {
+        F[pc.o[5] + i + k] = s[k];
+        if (pc.mode == 1) {
+            const float d = F[pc.o[9] + i + k] * s[k] * pc.c[2];
+            F[pc.o[6] + i + k] = s[k];
+            F[pc.o[7] + i + k] = d;
+            F[pc.o[8] + i + k] = d;
+        }
+    }
+}
+#endif
+
+#if KERNEL == K_PROLONG
+// x_f += P x_c. o: 0 pNode(8), 1 pW(8), 2 fine fixed, 3 coarse x, 4 fine x
+void main() {
+    if (done()) return;
+    const uint nd = gl_GlobalInvocationID.x;
+    if (nd >= pc.n) return;
+    if (I[pc.o[2] + int(nd)] != 0) return;
+    vec3 s = vec3(0);
+    for (int k = 0; k < 8; ++k) {
+        const int c = I[pc.o[0] + int(nd) * 8 + k];
+        if (c < 0) continue;
+        const int ci = pc.o[3] + c * 3;
+        s += F[pc.o[1] + int(nd) * 8 + k] * vec3(F[ci], F[ci + 1], F[ci + 2]);
+    }
+    const int i = pc.o[4] + int(nd) * 3;
+    F[i] += s.x; F[i + 1] += s.y; F[i + 2] += s.z;
+}
+#endif
+
+#if KERNEL == K_COARSE
+// Coarsest level: Jacobi-preconditioned CG in one workgroup, one node (3 unknowns) per
+// invocation, up to 2 each. The matrix is 3x3 blocks per node pair in ELL form, 27 slots per
+// node, slot-major (see gpu_fem.cpp) so neighbouring invocations read neighbouring words;
+// p lives in shared memory. o: 1 slot columns, 2 slot values (9 each), 3 b, 4 x, 5 diagInv,
+// 6 fixed. n: nodes; mode: max iterations; c: 0 relative residual^2 to stop
+shared vec3 sp[1536];  // 16 bytes each: 24 KB
+void main() {
+    if (done()) return;
+    const uint t = gl_LocalInvocationID.x;
+    const int nn = int(pc.n);
+    vec3 x[2], r[2], z[2], ap[2], dg[2];
+    vec2 s0 = vec2(0);
+    for (int j = 0; j < 2; ++j) {
+        const int nd = int(t) + j * 1024;
+        x[j] = vec3(0); r[j] = vec3(0); z[j] = vec3(0); ap[j] = vec3(0); dg[j] = vec3(0);
+        if (nd < nn) {
+            const int i = nd * 3;
+            if (I[pc.o[6] + nd] == 0) r[j] = vec3(F[pc.o[3] + i], F[pc.o[3] + i + 1], F[pc.o[3] + i + 2]);
+            dg[j] = vec3(F[pc.o[5] + i], F[pc.o[5] + i + 1], F[pc.o[5] + i + 2]);
+            z[j] = dg[j] * r[j];
+            sp[nd] = z[j];
+            s0 += vec2(dot(r[j], z[j]), dot(r[j], r[j]));
+        }
+    }
+    s0 = wg_sum2(s0);
+    float rz = s0.x;
+    const float bb = s0.y;
+    if (bb > 0) {
+        for (uint it = 0; it < pc.mode; ++it) {
+            // wg_sum2 above / below ends with a barrier, so sp is complete here.
+            float pap = 0;
+            for (int j = 0; j < 2; ++j) {
+                const int nd = int(t) + j * 1024;
+                if (nd >= nn) continue;
+                vec3 a = vec3(0);
+                for (int k = 0; k < 27; ++k) {
+                    const vec3 pc3 = sp[I[pc.o[1] + k * nn + nd]];
+                    const int v = pc.o[2] + 9 * (k * nn + nd);
+                    a.x += F[v] * pc3.x + F[v + 1] * pc3.y + F[v + 2] * pc3.z;
+                    a.y += F[v + 3] * pc3.x + F[v + 4] * pc3.y + F[v + 5] * pc3.z;
+                    a.z += F[v + 6] * pc3.x + F[v + 7] * pc3.y + F[v + 8] * pc3.z;
+                }
+                ap[j] = a;
+                pap += dot(sp[nd], a);
+            }
+            pap = wg_sum(pap);
+            if (!(pap > 0)) break;
+            const float alpha = rz / pap;
+            vec2 s = vec2(0);
+            for (int j = 0; j < 2; ++j) {
+                const int nd = int(t) + j * 1024;
+                if (nd >= nn) continue;
+                x[j] += alpha * sp[nd];
+                r[j] -= alpha * ap[j];
+                z[j] = dg[j] * r[j];
+                s += vec2(dot(r[j], r[j]), dot(r[j], z[j]));
+            }
+            s = wg_sum2(s);
+            if (s.x < pc.c[0] * bb) break;
+            const float beta = s.y / rz;
+            rz = s.y;
+            for (int j = 0; j < 2; ++j) {
+                const int nd = int(t) + j * 1024;
+                if (nd < nn) sp[nd] = z[j] + beta * sp[nd];
+            }
+            barrier();
+        }
+    }
+    for (int j = 0; j < 2; ++j) {
+        const int nd = int(t) + j * 1024;
+        if (nd >= nn) continue;
+        const int i = pc.o[4] + nd * 3;
+        F[i] = x[j].x; F[i + 1] = x[j].y; F[i + 2] = x[j].z;
+    }
+}
+#endif
+
+#if KERNEL == K_CGUPDATE
+// u += alpha p, r -= alpha Ap; partial sums of r.r and r.z (old z).
+// o: 0 u, 1 r, 2 p, 3 Ap (doubles), 4 z (floats)
+void main() {
+    if (done()) return;
+    const int i = int(gl_GlobalInvocationID.x);
+    f64vec2 s = f64vec2(0);
+    if (i < int(pc.n)) {
+        const double alpha = D[S_RZ] / D[S_PAP];
+        D[dw(pc.o[0]) + i] += alpha * D[dw(pc.o[2]) + i];
+        const double r = D[dw(pc.o[1]) + i] - alpha * D[dw(pc.o[3]) + i];
+        D[dw(pc.o[1]) + i] = r;
+        s = f64vec2(r * r, r * double(F[pc.o[4] + i]));
+    }
+    s = wg_sumd2(s);
+    if (gl_LocalInvocationID.x == 0) {
+        D[P0 + int(gl_WorkGroupID.x)] = s.x;
+        D[P0 + PMAX + int(gl_WorkGroupID.x)] = s.y;
+    }
+}
+#endif
+
+#if KERNEL == K_DOT
+// Partial sums of a.b. o: 0 a (doubles), 1 b (floats)
+void main() {
+    if (done()) return;
+    const int i = int(gl_GlobalInvocationID.x);
+    const double v = i < int(pc.n) ? D[dw(pc.o[0]) + i] * double(F[pc.o[1] + i]) : 0.0;
+    const double s = wg_sumd2(f64vec2(v, 0)).x;
+    if (gl_LocalInvocationID.x == 0) D[P0 + int(gl_WorkGroupID.x)] = s;
+}
+#endif
+
+#if KERNEL == K_REDUCE
+// Adds up the partial sums and updates the CG scalars (one workgroup).
+// mode 0: pAp (breakdown if not > 0)   1: r.r and old r.z, counts the iteration, convergence
+// mode 2: new r.z -> beta (Polak-Ribiere), rz   3: r.r only   4: rz only
+void main() {
+    if (done()) return;
+    f64vec2 s = f64vec2(0);
+    for (uint k = gl_LocalInvocationID.x; k < pc.np; k += 256)
+        s += f64vec2(D[P0 + int(k)], D[P0 + PMAX + int(k)]);
+    s = wg_sumd2(s);
+    if (gl_LocalInvocationID.x != 0) return;
+    if (pc.mode == 0) {
+        D[S_PAP] = s.x;
+        if (!(s.x > 0)) I[S_DONE] = 2;
+    } else if (pc.mode == 1) {
+        D[S_RR] = s.x;
+        D[S_RZOLD] = s.y;
+        I[S_ITS] += 1;
+        if (s.x < D[S_TOL2F2]) I[S_DONE] = 1;
+    } else if (pc.mode == 2) {
+        D[S_BETA] = max(0.0, (s.x - D[S_RZOLD]) / D[S_RZ]);
+        D[S_RZ] = s.x;
+    } else if (pc.mode == 3) {
+        D[S_RR] = s.x;
+    } else {
+        D[S_RZ] = s.x;
+    }
+}
+#endif
+
+#if KERNEL == K_PUPDATE
+// mode 0: p = z + beta p   mode 1: p = z. o: 0 p (doubles), 1 z (floats)
+void main() {
+    if (done()) return;
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= int(pc.n)) return;
+    const double beta = pc.mode == 0 ? D[S_BETA] : 0.0;
+    D[dw(pc.o[0]) + i] = double(F[pc.o[1] + i]) + beta * D[dw(pc.o[0]) + i];
+}
+#endif

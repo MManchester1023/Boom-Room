@@ -43,12 +43,16 @@ add_library(imgui STATIC
 target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
 target_link_libraries(imgui PUBLIC SDL3::SDL3 Vulkan::Vulkan)
 
-# Simulation: no graphics dependencies, so it can be tested headless.
+
+# Simulation: no window or renderer dependencies, so it can be tested headless. The
+# load-path solve uses Vulkan compute when a GPU is available (src/sim/gpu_fem.cpp).
 add_library(boomsim STATIC
-  src/sim/material.cpp src/sim/world.cpp src/sim/fem.cpp src/sim/simulation.cpp
+  src/sim/material.cpp src/sim/world.cpp src/sim/fem.cpp src/sim/gpu_fem.cpp src/sim/simulation.cpp
   src/core/thread_pool.cpp)
 target_include_directories(boomsim PUBLIC src)
 target_compile_options(boomsim PRIVATE -O3 -march=x86-64-v3 -Wall -Wextra)
+# Vulkan structs are zero-filled with {sType} initialisers.
+set_source_files_properties(src/sim/gpu_fem.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
 
 # Shaders compiled to C arrays and included at build time.
 set(SHADER_OUT ${CMAKE_BINARY_DIR}/shaders)
@@ -60,7 +64,17 @@ foreach(sh raymarch.comp)
     DEPENDS ${CMAKE_SOURCE_DIR}/shaders/${sh} ${CMAKE_SOURCE_DIR}/shaders/common.glsl)
   list(APPEND SHADER_INCS ${SHADER_OUT}/${sh}.inc)
 endforeach()
+# Load-path solver kernels: shaders/fem.comp built once per kernel (KERNEL=1..10).
+foreach(k RANGE 1 10)
+  add_custom_command(OUTPUT ${SHADER_OUT}/fem${k}.comp.inc
+    COMMAND Vulkan::glslc --target-env=vulkan1.2 -O -DKERNEL=${k} -mfmt=c ${CMAKE_SOURCE_DIR}/shaders/fem.comp -o ${SHADER_OUT}/fem${k}.comp.inc
+    DEPENDS ${CMAKE_SOURCE_DIR}/shaders/fem.comp)
+  list(APPEND SHADER_INCS ${SHADER_OUT}/fem${k}.comp.inc)
+endforeach()
 add_custom_target(shaders DEPENDS ${SHADER_INCS})
+add_dependencies(boomsim shaders)
+target_include_directories(boomsim PRIVATE ${SHADER_OUT})
+target_link_libraries(boomsim PUBLIC Vulkan::Vulkan)
 
 add_executable(boomroom
   src/app/main.cpp src/app/camera.cpp

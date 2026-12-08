@@ -16,6 +16,9 @@ double ms_since(Clock::time_point t) {
 
 Simulation::Simulation(int nx, int ny, int nz) {
     world_.resize(nx, ny, nz);
+    gpu_ = GpuFem::create(&gpuNote_);
+    if (gpu_) fem_.set_gpu(gpu_.get());
+    else gpuNote_ = "CPU (" + gpuNote_ + ")";
     s1_.assign(world_.count(), 0);
     s3_.assign(world_.count(), 0);
     util_.assign(world_.count(), 0);
@@ -98,11 +101,16 @@ void Simulation::step(double dt) {
 
     const auto ts = Clock::now();
     if (!solve_done()) {
-        // One iteration at a time (~5 ms on the M1 room) until converged or the tick budget
-        // is spent, so a tick overruns its budget by at most one iteration.
+        // Until converged or the tick budget is spent: one iteration at a time on the CPU
+        // (~5 ms on the M1 room), up to 8 per submit on the GPU, so a tick overruns its
+        // budget by at most one call.
         while (!solve_done() && ms_since(ts) < tuning_.tickBudgetMs)
         {
-            const int n = fem_.iterate(1, tuning_.solveTolerance, pool_);
+            // The GPU runs a few iterations per submit; never past the next checkpoint.
+            const int room = std::min(nextCheckpoint_ - stats_.iterationsThisSolve,
+                                      tuning_.maxSolveIterations - stats_.iterationsThisSolve);
+            const int batch = fem_.on_gpu() ? std::clamp(room, 1, 8) : 1;
+            const int n = fem_.iterate(batch, tuning_.solveTolerance, pool_);
             stats_.iterationsThisSolve += n;
             stats_.totalIterations += n;
             if (n == 0) {
@@ -126,6 +134,7 @@ void Simulation::step(double dt) {
     stats_.relativeResidual = fem_.relative_residual();
     stats_.converged = fem_.converged();
     stats_.elements = fem_.element_count();
+    stats_.gpuSolve = fem_.on_gpu();
     stats_.nodes = fem_.node_count();
     stats_.fallingChunks = int(chunks_.size());
     stats_.tickMs = ms_since(t0);

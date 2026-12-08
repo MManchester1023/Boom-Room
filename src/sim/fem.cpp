@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "core/thread_pool.h"
+#include "sim/gpu_fem.h"
 #include "sim/material.h"
 
 namespace {
@@ -158,6 +159,7 @@ void FemSolver::finish_level(Level& L) {
 void FemSolver::build(const World& w, const std::vector<uint8_t>& active, ThreadPool* pool) {
     const int gnx = w.nx + 1, gny = w.ny + 1, gnz = w.nz + 1;
     const size_t gridNodes = size_t(gnx) * gny * gnz;
+    sync_u();
     if (levels_.empty() || levels_[0].gnx != gnx || levels_[0].gny != gny || levels_[0].gnz != gnz) {
         levels_.assign(1, Level{});
         levels_[0].gnx = gnx; levels_[0].gny = gny; levels_[0].gnz = gnz;
@@ -342,6 +344,10 @@ void FemSolver::update_stiffness(const World& w, ThreadPool* pool) {
         if (l + 1 < levels_.size()) estimate_lambda(l, pool);
     }
     converged_ = false;
+    if (gpu_) {
+        sync_u();
+        gpuActive_ = !empty() && fNorm_ > 0 && gpu_->upload(*this);
+    }
 }
 
 void FemSolver::galerkin(size_t cl, ThreadPool* pool) {
@@ -515,6 +521,22 @@ void FemSolver::residual(Level& L, ThreadPool& pool) {
     });
 }
 
+void FemSolver::cheb_coeffs(const Level& L, double& invTheta, double& c1, double& c2) const {
+    // Same numbers smooth() uses (its first loop step).
+    const double hi = kChebSafety * L.lambdaMax, lo = hi / kChebRatio;
+    const double theta = (hi + lo) / 2, delta = (hi - lo) / 2, sigma = theta / delta;
+    const double rho = 1 / sigma, rhoN = 1 / (2 * sigma - rho);
+    invTheta = 1 / theta;
+    c1 = rhoN * rho;
+    c2 = 2 * rhoN / delta;
+}
+
+void FemSolver::sync_u() const {
+    if (!uOnGpu_) return;
+    gpu_->download_u(u_);
+    uOnGpu_ = false;
+}
+
 void FemSolver::smooth(Level& L, bool zeroStart, bool keepResidual, ThreadPool& pool) {
     // Chebyshev iteration on D^-1 A (kChebDegree updates of x). With keepResidual,
     // leaves L.r = L.b - A L.x up to date (one more product).
@@ -686,6 +708,10 @@ void FemSolver::restart(ThreadPool& pool) {
         converged_ = true;
         return;
     }
+    if (gpuActive_) {
+        relRes_ = gpu_->restart();
+        return;
+    }
     const Level& L = levels_[0];
     matvec(L, u_, ap_, false, &pool, nullptr);
     double rr = 0;
@@ -708,6 +734,15 @@ int FemSolver::iterate(int maxIters, double tol, ThreadPool& pool) {
         converged_ = true;
         relRes_ = 0;
         return 0;
+    }
+    if (gpuActive_) {
+        if (relRes_ < tol) {
+            converged_ = true;
+            return 0;
+        }
+        const int it = gpu_->iterate(maxIters, tol, relRes_, converged_);
+        uOnGpu_ = true;
+        return it;
     }
     const Level& L = levels_[0];
     const size_t ndof = u_.size();
@@ -761,6 +796,7 @@ int FemSolver::iterate(int maxIters, double tol, ThreadPool& pool) {
 }
 
 void FemSolver::compute_stress(const World& w, std::vector<ElementStress>& out, ThreadPool& pool) const {
+    sync_u();
     out.resize(elemVoxel_.size());
     double dmat[MAT_COUNT][6][6];
     for (int m = 1; m < MAT_COUNT; ++m) elasticity(material(uint8_t(m)).poisson, dmat[m]);
@@ -800,6 +836,7 @@ void FemSolver::compute_stress(const World& w, std::vector<ElementStress>& out, 
 
 std::array<double, 3> FemSolver::displacement(int gx, int gy, int gz) const {
     if (levels_.empty()) return {0, 0, 0};
+    sync_u();
     const Level& L = levels_[0];
     if (gx < 0 || gy < 0 || gz < 0 || gx >= L.gnx || gy >= L.gny || gz >= L.gnz) return {0, 0, 0};
     const int32_t n = L.nodeOfGrid[L.grid_node(gx, gy, gz)];
@@ -808,6 +845,7 @@ std::array<double, 3> FemSolver::displacement(int gx, int gy, int gz) const {
 }
 
 double FemSolver::ground_reaction_y() const {
+    sync_u();
     const Level& L = levels_[0];
     std::vector<double> ku(u_.size());
     matvec(L, u_, ku, true, nullptr, nullptr);

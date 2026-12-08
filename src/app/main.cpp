@@ -192,6 +192,7 @@ int run_selftest(const char* outPath, bool validation) {
     FILE* f = std::fopen(outPath, "w");
     if (!f) return 2;
     std::fprintf(f, "{\n  \"gpu\": \"%s\",\n", ctx.gpuName.c_str());
+    std::fprintf(f, "  \"solver\": \"%s\",\n", sim.gpu_name().c_str());
     std::fprintf(f, "  \"initial\": {\"solve_ms\": %.1f, \"iterations\": %d, \"elements\": %zu, \"max_util\": %.4f, \"overstressed\": %d, \"converged\": %s},\n",
                  solveMs, stInitial.lastSolveIterations, stInitial.elements, stInitial.maxUtilization, stInitial.overstressed,
                  stInitial.converged ? "true" : "false");

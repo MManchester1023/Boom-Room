@@ -6,6 +6,7 @@
 #include "sim/world.h"
 
 class ThreadPool;
+class GpuFem;
 
 // Linear-elastic finite elements on the voxel grid: every solid, grounded voxel is an
 // 8-node hexahedron; neighbouring voxels share corner nodes, so the structure is one
@@ -27,6 +28,11 @@ public:
 
     FemSolver();
 
+    // Runs restart/iterate on this GPU when the mesh fits it (null: CPU only). The GPU keeps
+    // the displacements; they are copied back when the CPU needs them.
+    void set_gpu(GpuFem* gpu) { gpu_ = gpu; gpuActive_ = false; }
+    bool on_gpu() const { return gpuActive_; }
+
     // Rebuilds the mesh from the voxels flagged in `active` (per voxel, nonzero = in).
     // Keeps the previous displacements as the starting guess.
     void build(const World& w, const std::vector<uint8_t>& active, ThreadPool* pool = nullptr);
@@ -42,6 +48,7 @@ public:
     size_t element_count() const { return elemVoxel_.size(); }
     size_t node_count() const { return levels_.empty() ? 0 : levels_[0].nodeGrid.size(); }
     size_t level_count() const { return levels_.size(); }
+    size_t level_nodes(size_t l) const { return levels_[l].nodeGrid.size(); }
     bool empty() const { return elemVoxel_.empty(); }
 
     // Stress at each element centre, in element order; voxel index via element_voxel().
@@ -55,6 +62,7 @@ public:
     double total_weight() const { return totalWeight_; }
 
 private:
+    friend class GpuFem;
     // One level of the multigrid hierarchy. Level 0 is the voxel mesh; each coarser level
     // merges 2x2x2 cells into one element whose stiffness is the Galerkin product
     // P^T K P of its children, so thin walls and slabs keep their true stiffness.
@@ -100,6 +108,9 @@ private:
     void precondition(ThreadPool& pool);                 // z_ = M^-1 r_
 
     void galerkin(size_t coarse, ThreadPool* pool);     // elemK of a coarse level from its children
+    // Chebyshev smoother coefficients of a level: 1/theta, and c1, c2 of the second update.
+    void cheb_coeffs(const Level& L, double& invTheta, double& c1, double& c2) const;
+    void sync_u() const;                                 // copy displacements back from the GPU
 
     // Unit element stiffness (E = 1, h = 1) per material, and the centre strain matrix.
     std::vector<std::array<double, 24 * 24>> ke_;
@@ -115,7 +126,11 @@ private:
     std::vector<int32_t> elemVoxel_;
     std::vector<uint8_t> elemMat_;
 
-    std::vector<double> f_, u_, r_, z_, p_, ap_;
+    std::vector<double> f_, r_, z_, p_, ap_;
+    mutable std::vector<double> u_;
+    GpuFem* gpu_ = nullptr;
+    bool gpuActive_ = false;                    // this mesh is on the GPU
+    mutable bool uOnGpu_ = false;               // the GPU has newer displacements than u_
     double rz_ = 0, fNorm_ = 0, relRes_ = 1, totalWeight_ = 0;
     bool converged_ = false;
 };

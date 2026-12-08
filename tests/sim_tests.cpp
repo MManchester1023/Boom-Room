@@ -8,7 +8,9 @@
 #include <string>
 #include <vector>
 
+#include "core/thread_pool.h"
 #include "sim/fem.h"
+#include "sim/gpu_fem.h"
 #include "sim/material.h"
 #include "sim/simulation.h"
 #include "sim/world.h"
@@ -231,6 +233,42 @@ void test_m1_room() {
     CHECK(rel_err(r, w) < 0.005);
 }
 
+// The GPU solve (design.md §13.5) against the CPU one on the M1 room: same stresses to well
+// inside the solver tolerance. Skipped when there is no usable GPU.
+void test_gpu_matches_cpu() {
+    std::string why;
+    auto gpu = GpuFem::create(&why);
+    if (!gpu) {
+        std::printf("    skipped: no GPU solve (%s)\n", why.c_str());
+        return;
+    }
+    World w;
+    w.resize(128, 48, 128);
+    build_m1_room(w);
+    std::vector<uint8_t> active(w.count());
+    for (size_t i = 0; i < w.count(); ++i) active[i] = w.mat[i] != MAT_AIR;
+    ThreadPool pool;
+    FemSolver cpu, g;
+    g.set_gpu(gpu.get());
+    cpu.build(w, active, &pool);
+    g.build(w, active, &pool);
+    CHECK(g.on_gpu());
+    cpu.restart(pool);
+    g.restart(pool);
+    const int ic = cpu.iterate(1000, 1e-3, pool), ig = g.iterate(1000, 1e-3, pool);
+    std::vector<FemSolver::ElementStress> sc, sg;
+    cpu.compute_stress(w, sc, pool);
+    g.compute_stress(w, sg, pool);
+    double maxDiff = 0;
+    for (size_t e = 0; e < sc.size(); ++e) maxDiff = std::max(maxDiff, double(std::fabs(sc[e].utilization - sg[e].utilization)));
+    std::printf("    %s: iterations cpu %d gpu %d, max utilization difference %.2e\n", gpu->device_name().c_str(), ic, ig, maxDiff);
+    CHECK(g.converged());
+    CHECK(std::abs(ig - ic) <= 2);
+    CHECK(sc.size() == sg.size());
+    CHECK(maxDiff < 1e-4);
+    CHECK(rel_err(g.ground_reaction_y(), cpu.ground_reaction_y()) < 1e-4);
+}
+
 struct Test {
     const char* name;
     std::function<void()> fn;
@@ -247,6 +285,7 @@ int main() {
         {"5 removing support collapses", test_support_removal},
         {"6 damage tool removes voxels", test_damage_tool},
         {"7 M1 room is stable", test_m1_room},
+        {"8 GPU solve matches CPU", test_gpu_matches_cpu},
     };
     int failed = 0;
     for (const Test& t : tests) {
