@@ -12,4 +12,9 @@ Each round is a table. Notes are logged here first and only built on request.
 
 -->
 
-No rounds yet.
+## Round 1 — 2026-12-08 (M1, commit 469438f)
+
+| # | Note | Current state from the code | Proposed fix | Needs from owner |
+|---|---|---|---|---|
+| 1 | Load needs looking at: a room this chewed up would not stand, let alone show almost no load. | Every voxel is glued to all six neighbours through shared FEM nodes, so what's left acts as one cast shell: a thin neck can carry tension and bending, and the roof is rigidly fixed to the walls. Loads are self-weight only (a one-storey room puts roughly 0.1–0.5 MPa in the walls; estimate, not measured) against concrete at 3 MPa tension and 30 MPa compression, and steel at 250 MPa never fails, so the beams tie things together. The solve is linear and static: no buckling of thin slivers and no shock when a support suddenly goes. The values come from `material.cpp` (my guesses) and `fem.cpp` (`compute_stress`). | Pick one or more: **A** weak joints: faces between different materials, or between wall and roof, get a much lower tensile and shear strength than solid material and fail first (biggest change: needs per-face stress). **B** realistic "cracked plain concrete": cut concrete's tensile strength to about a tenth (quick, a numbers change). **C** slenderness: thin compressed pieces lose strength with height-to-thickness, a stand-in for buckling (medium). **D** shock factor: right after something fails, load is doubled for the next check (small). Suggest **B + D** first, then **A** if it still holds up too well. | Which of A–D, and whether realism or game feel wins when they disagree |
+| 2 | The load view shows nearly the whole wreck as flat green ("perfect structural rigidity"). | The load ramp in `shaders/common.glsl` is linear: green at 0 to yellow at 50% of strength, red at 100%. Most of the room sits at 1–30% of strength (the top is 37%), so it all looks the same green. | Use a log scale (for example 1%, 10%, 100% as green, yellow, red) or show stress in MPa with a legend, so low load still shows where it flows. | OK to change the colour scale |
