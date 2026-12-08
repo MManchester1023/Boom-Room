@@ -3,6 +3,7 @@
 Newest first. ✔ #N marks a finished STATUS item.
 
 ## 2026-12-08
+- ✔ #8 Vulkan SDK 1.4.363.1 checked: glslc compiles and spirv-val passes a compute shader; gcc builds and links a test against vulkan-1; validation layer loads; RX 6650 XT reports Vulkan 1.4.315.
 - ✔ #1 Tech stack decided: C++20 + Vulkan + SDL3 + Dear ImGui + VMA, CMake + gcc; recorded as design.md §13.5 (Open Questions moved to §13.6). Added #8: install the Vulkan SDK.
 - ✔ #2 Remote added (github.com/MManchester1023/Boom-Room) and first push.
 - Repo set up (git, `.gitignore`); Mat's original CLAUDE.md, agents.md and design.md committed unchanged as "Owner's edits".
