@@ -11,7 +11,7 @@ class ThreadPool;
 // 8-node hexahedron; neighbouring voxels share corner nodes, so the structure is one
 // continuous body. Nodes on the ground plane (y = 0) are fixed. Self-weight is the load.
 // Solved matrix-free with conjugate gradients preconditioned by a geometric multigrid
-// V-cycle (Jacobi smoothing), warm-started from the last solution so a local change only
+// V-cycle (Chebyshev smoothing, Galerkin coarse levels), warm-started from the last solution so a local change only
 // needs a short re-solve.
 //
 // This is the load-path system of design.md §5.2: load reaches the ground through the
@@ -29,9 +29,9 @@ public:
 
     // Rebuilds the mesh from the voxels flagged in `active` (per voxel, nonzero = in).
     // Keeps the previous displacements as the starting guess.
-    void build(const World& w, const std::vector<uint8_t>& active);
+    void build(const World& w, const std::vector<uint8_t>& active, ThreadPool* pool = nullptr);
     // Re-reads per-voxel damage (stiffness scale) without changing the mesh.
-    void update_stiffness(const World& w);
+    void update_stiffness(const World& w, ThreadPool* pool = nullptr);
     // Restarts conjugate gradients from the current displacements.
     void restart(ThreadPool& pool);
     // Runs up to maxIters iterations; stops early once the relative residual is below tol.
@@ -56,7 +56,8 @@ public:
 
 private:
     // One level of the multigrid hierarchy. Level 0 is the voxel mesh; each coarser level
-    // merges 2x2x2 cells into one element with the children's averaged stiffness.
+    // merges 2x2x2 cells into one element whose stiffness is the Galerkin product
+    // P^T K P of its children, so thin walls and slabs keep their true stiffness.
     struct Level {
         int gnx = 0, gny = 0, gnz = 0;                  // grid node dimensions
         std::vector<int32_t> nodeOfGrid;                // grid node -> compact node, -1 if none
@@ -65,9 +66,13 @@ private:
         std::vector<uint8_t> fixed;
         std::vector<std::array<int32_t, 3>> elemCell;
         std::vector<std::array<int32_t, 8>> elemNodes;
-        std::vector<uint8_t> elemKe;                    // index into ke_
-        std::vector<double> elemScale;                  // E * h_level * (1 - damage), averaged on coarse levels
+        std::vector<uint8_t> elemKe;                    // index into ke_ (when not dense)
+        std::vector<double> elemScale;                  // E * h_level * (1 - damage) (when not dense)
+        std::vector<int32_t> elemDense;                 // -1: Ke * scale; else block in elemK
+        std::vector<float> elemK;                       // coarse levels: dense 24x24 blocks
         std::vector<int32_t> elemParent;                // element on the next coarser level
+        std::vector<uint8_t> elemOctant;                // which of the parent's 8 cells this one is
+        std::vector<int32_t> childStart, childList;     // coarse levels: children on the finer level
         mutable std::vector<double> elemOut;            // matvec scratch, 24 per element
         std::vector<double> diagInv;
         // Prolongation from the next coarser level: per node, up to 8 (coarse node, weight).
@@ -76,7 +81,8 @@ private:
         // Restriction (transpose of the coarser level's prolongation), gathered per node.
         std::vector<int32_t> rStart, rFine;
         std::vector<float> rW;
-        std::vector<double> x, b, r;
+        std::vector<double> x, b, r, d, t;
+        double lambdaMax = 1;                           // largest eigenvalue of D^-1 A (smoother)
         size_t grid_node(int gx, int gy, int gz) const { return size_t(gx) + size_t(gnx) * (size_t(gy) + size_t(gny) * gz); }
     };
 
@@ -87,18 +93,24 @@ private:
     void matvec(const Level& L, const std::vector<double>& in, std::vector<double>& out, bool fixedRows,
                 ThreadPool* pool, double* dotWithIn) const;
     void residual(Level& L, ThreadPool& pool);           // L.r = L.b - A L.x
-    void smooth(Level& L, int sweeps, bool zeroStart, ThreadPool& pool);
+    void smooth(Level& L, bool zeroStart, bool keepResidual, ThreadPool& pool);  // Chebyshev
+    void estimate_lambda(size_t level, ThreadPool* pool);
     void vcycle(size_t l, ThreadPool& pool);             // L.x ~= A^-1 L.b
     void coarse_solve(Level& L, ThreadPool& pool);
     void precondition(ThreadPool& pool);                 // z_ = M^-1 r_
 
-    // Unit element stiffness (E = 1, h = 1) per material (+ one averaged entry for coarse
-    // levels), and the centre strain matrix.
+    void galerkin(size_t coarse, ThreadPool* pool);     // elemK of a coarse level from its children
+
+    // Unit element stiffness (E = 1, h = 1) per material, and the centre strain matrix.
     std::vector<std::array<double, 24 * 24>> ke_;
+    // Trilinear interpolation from a parent cell's 8 corners to the 8 corners of its child
+    // in octant o: q_[o][child corner][parent corner].
+    double q_[8][8][8];
     std::array<double, 6 * 24> bc_{};
 
     std::vector<Level> levels_;
     std::vector<float> uGrid_;                  // warm-start store, 3 per level-0 grid node
+    std::vector<double> lambdaPrev_;            // last smoother eigenvalue estimate per level
 
     std::vector<int32_t> elemVoxel_;
     std::vector<uint8_t> elemMat_;

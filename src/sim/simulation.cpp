@@ -90,7 +90,7 @@ void Simulation::step(double dt) {
     update_chunks(dt);
     if (topologyDirty_) rebuild_topology();
     else if (stiffnessDirty_) {
-        fem_.update_stiffness(world_);
+        fem_.update_stiffness(world_, &pool_);
         fem_.restart(pool_);
         stiffnessDirty_ = false;
         stressChecked_ = false;
@@ -101,10 +101,11 @@ void Simulation::step(double dt) {
 
     const auto ts = Clock::now();
     if (!solve_done()) {
-        // Iterate in small batches until converged or the tick budget is spent.
+        // One iteration at a time (~5 ms on the M1 room) until converged or the tick budget
+        // is spent, so a tick overruns its budget by at most one iteration.
         while (!solve_done() && ms_since(ts) < tuning_.tickBudgetMs)
         {
-            const int n = fem_.iterate(16, tuning_.solveTolerance, pool_);
+            const int n = fem_.iterate(1, tuning_.solveTolerance, pool_);
             stats_.iterationsThisSolve += n;
             stats_.totalIterations += n;
         }
@@ -131,7 +132,7 @@ void Simulation::step(double dt) {
 int Simulation::solve(int maxIters) {
     if (topologyDirty_) rebuild_topology();
     if (stiffnessDirty_) {
-        fem_.update_stiffness(world_);
+        fem_.update_stiffness(world_, &pool_);
         fem_.restart(pool_);
         stiffnessDirty_ = false;
     }
@@ -310,7 +311,7 @@ void Simulation::rebuild_topology() {
         voxelsChanged_ = true;
     }
     stats_.solidVoxels = solid;
-    fem_.build(world_, grounded);
+    fem_.build(world_, grounded, &pool_);
     fem_.restart(pool_);
     stressChecked_ = false;
     solving_ = true;

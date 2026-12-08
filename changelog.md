@@ -3,6 +3,7 @@
 Newest first. ✔ #N marks a finished STATUS item.
 
 ## 2026-12-08
+- #10 (first pass, still open) Load-path solver about 3–4x faster with the same results: coarse multigrid levels now use the exact Galerkin product of their children (full, uniform cells keep a shared stiffness), Chebyshev smoothing instead of damped Jacobi, thread-pool workers spin briefly between jobs instead of sleeping, and the sim checks its time budget after every iteration instead of every 16. Solver tolerance 1e-4 → 1e-3: stress differs from a 1e-8 solve by at most 0.002% of strength, and collapse results were identical at 1e-3, 1e-4 and 1e-6. Undamaged room: 860 → ~250 ms, 69 → 38 iterations; re-solve per failure wave 0.6–1.5 s → ~0.1–0.35 s. Still far over the 1.5 ms budget.
 - Mat confirmed concrete tensile strength 1.5 MPa; noted in `material.cpp`.
 - ✔ #12 (B + D) Concrete tensile strength 3 → 1.5 MPa: a tenth (0.3 MPa) overloaded 363 voxels at the tops of the undamaged room's walls, so 1.5 is the lowest round value that keeps it standing (max load 74% of strength). Shock: on the first stress check after voxels fail, each voxel's increase in load counts double (`Tuning::shockFactor` 2, a guess). With both side walls removed the roof now falls; before, it stood. Weak joints (A) and slenderness (C) are not built.
 - ✔ #13 Load view: square-root colour scale, so 6% of strength is yellow-green, 25% yellow, 56% orange and 100% red. The health view keeps its linear scale.

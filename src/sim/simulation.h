@@ -24,7 +24,8 @@
 class Simulation {
 public:
     struct Tuning {
-        double solveTolerance = 1e-4;   // relative CG residual counted as converged
+        double solveTolerance = 1e-3;   // relative CG residual counted as converged; stress error
+                                        // vs. a 1e-8 solve measured at 0.002% of strength
         double tickBudgetMs = 8.0;      // CG time per tick on the sim thread
         int maxSolveIterations = 400;   // after this many CG iterations, check stress anyway (guess)
         float shockFactor = 2.0f;       // load multiplier for the first check after voxels fail (guess)

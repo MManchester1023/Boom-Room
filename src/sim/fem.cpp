@@ -67,10 +67,13 @@ void principal(const double s[6], double& s1, double& s2, double& s3) {
 }  // namespace
 
 namespace {
-constexpr int kCoarseKe = MAT_COUNT;     // averaged element used on coarse levels
-constexpr double kCoarseNu = 0.25;
-constexpr double kJacobiOmega = 0.6;
-constexpr int kSmoothSweeps = 2;
+// Chebyshev smoothing (Jacobi-preconditioned): damps the error components with
+// eigenvalues of D^-1 A in [lambdaMax / kChebRatio, lambdaMax]; the coarser level
+// handles the rest. Degree = matrix products per smoothing pass.
+constexpr int kChebDegree = 2;
+constexpr double kChebRatio = 20;
+constexpr double kChebSafety = 1.15;   // power iteration underestimates lambdaMax
+constexpr int kPowerIters = 8;
 constexpr size_t kCoarsestNodes = 800;
 constexpr size_t kMaxLevels = 6;
 
@@ -101,9 +104,19 @@ void unit_stiffness(double nu, std::array<double, 24 * 24>& k) {
 }  // namespace
 
 FemSolver::FemSolver() {
-    ke_.resize(MAT_COUNT + 1);
+    ke_.resize(MAT_COUNT);
     for (int m = 1; m < MAT_COUNT; ++m) unit_stiffness(material(uint8_t(m)).poisson, ke_[m]);
-    unit_stiffness(kCoarseNu, ke_[kCoarseKe]);
+    // Child corner l of octant o sits at (o + l) / 2 in parent cell units, per axis.
+    for (int o = 0; o < 8; ++o)
+        for (int l = 0; l < 8; ++l)
+            for (int a = 0; a < 8; ++a) {
+                double w = 1;
+                for (int ax = 0; ax < 3; ++ax) {
+                    const double t = (((o >> ax) & 1) + ((l >> ax) & 1)) * 0.5;
+                    w *= ((a >> ax) & 1) ? t : 1 - t;
+                }
+                q_[o][l][a] = w;
+            }
     double b[6][24];
     strain_matrix(0, 0, 0, b);
     for (int r = 0; r < 6; ++r)
@@ -142,7 +155,7 @@ void FemSolver::finish_level(Level& L) {
     L.r.assign(nn * 3, 0);
 }
 
-void FemSolver::build(const World& w, const std::vector<uint8_t>& active) {
+void FemSolver::build(const World& w, const std::vector<uint8_t>& active, ThreadPool* pool) {
     const int gnx = w.nx + 1, gny = w.ny + 1, gnz = w.nz + 1;
     const size_t gridNodes = size_t(gnx) * gny * gnz;
     if (levels_.empty() || levels_[0].gnx != gnx || levels_[0].gny != gny || levels_[0].gnz != gnz) {
@@ -176,6 +189,7 @@ void FemSolver::build(const World& w, const std::vector<uint8_t>& active) {
         elemMat_.push_back(w.mat[v]);
     }
     finish_level(L);
+    L.elemDense.assign(L.elemNodes.size(), -1);
 
     const size_t nn = L.nodeGrid.size(), ndof = nn * 3;
     f_.assign(ndof, 0);
@@ -200,7 +214,7 @@ void FemSolver::build(const World& w, const std::vector<uint8_t>& active) {
     ap_.assign(ndof, 0);
 
     while (levels_.back().nodeGrid.size() > kCoarsestNodes && levels_.size() < kMaxLevels) build_coarse(levels_.size() - 1);
-    update_stiffness(w);
+    update_stiffness(w, pool);
 }
 
 void FemSolver::build_coarse(size_t fi) {
@@ -212,18 +226,28 @@ void FemSolver::build_coarse(size_t fi) {
         C.nodeOfGrid.assign(size_t(C.gnx) * C.gny * C.gnz, -1);
         std::vector<int32_t> cellElem(size_t(cx) * cy * cz, -1);
         std::vector<int32_t> parent(F.elemCell.size());
+        std::vector<uint8_t> octant(F.elemCell.size());
         for (size_t e = 0; e < F.elemCell.size(); ++e) {
             const auto& c = F.elemCell[e];
             const int x = c[0] / 2, y = c[1] / 2, z = c[2] / 2;
             int32_t& ce = cellElem[size_t(x) + size_t(cx) * (size_t(y) + size_t(cy) * z)];
             if (ce < 0) {
                 ce = int32_t(C.elemNodes.size());
-                add_element(C, x, y, z, uint8_t(kCoarseKe));
+                add_element(C, x, y, z, 0);
             }
             parent[e] = ce;
+            octant[e] = uint8_t((c[0] & 1) | ((c[1] & 1) << 1) | ((c[2] & 1) << 2));
         }
         finish_level(C);
+        // Children of each coarse element, for the Galerkin product.
+        C.childStart.assign(C.elemNodes.size() + 1, 0);
+        for (int32_t p : parent) ++C.childStart[size_t(p) + 1];
+        for (size_t c = 0; c < C.elemNodes.size(); ++c) C.childStart[c + 1] += C.childStart[c];
+        C.childList.assign(parent.size(), 0);
+        std::vector<int32_t> at(C.childStart.begin(), C.childStart.end() - 1);
+        for (size_t e = 0; e < parent.size(); ++e) C.childList[size_t(at[size_t(parent[e])]++)] = int32_t(e);
         levels_[fi].elemParent = std::move(parent);
+        levels_[fi].elemOctant = std::move(octant);
     }
     levels_.push_back(std::move(C));
     Level& F = levels_[fi];
@@ -291,34 +315,125 @@ void FemSolver::update_diag(Level& L) {
                 const int32_t e = L.nodeSlots[n][l];
                 if (e < 0) continue;
                 const int row = 3 * l + d;
-                s += L.elemScale[e] * ke_[L.elemKe[e]][row * 24 + row];
+                const int32_t dn = L.elemDense[size_t(e)];
+                s += dn < 0 ? L.elemScale[size_t(e)] * ke_[L.elemKe[size_t(e)]][row * 24 + row]
+                            : double(L.elemK[size_t(dn) * 576 + row * 24 + row]);
             }
             L.diagInv[n * 3 + d] = s > 0 ? 1 / s : 0;
         }
     }
 }
 
-void FemSolver::update_stiffness(const World& w) {
+void FemSolver::update_stiffness(const World& w, ThreadPool* pool) {
     Level& L = levels_[0];
     for (size_t e = 0; e < elemVoxel_.size(); ++e) {
         const float dmg = w.damage[size_t(elemVoxel_[e])];
         L.elemScale[e] = double(material(elemMat_[e]).youngs) * kVoxelSize * std::max(1.0 - dmg, 0.01);
     }
-    // Coarse element of size 2h holding the average of its 8 cells: E_avg * 2h = sum(E h) / 4.
-    for (size_t l = 1; l < levels_.size(); ++l) {
-        Level& F = levels_[l - 1];
-        Level& C = levels_[l];
-        std::fill(C.elemScale.begin(), C.elemScale.end(), 0.0);
-        for (size_t e = 0; e < F.elemScale.size(); ++e) C.elemScale[size_t(F.elemParent[e])] += F.elemScale[e] / 4;
+    for (size_t l = 1; l < levels_.size(); ++l) galerkin(l, pool);
+    for (size_t l = 0; l < levels_.size(); ++l) {
+        update_diag(levels_[l]);
+        if (l + 1 < levels_.size()) estimate_lambda(l, pool);
     }
-    for (Level& lv : levels_) update_diag(lv);
     converged_ = false;
+}
+
+void FemSolver::galerkin(size_t cl, ThreadPool* pool) {
+    // K_parent = sum over children of Q^T K_child Q, where Q interpolates the parent's corner
+    // displacements to the child's corners (the trilinear prolongation restricted to one
+    // cell). Fixed fine nodes get zero rows in Q, matching the prolongation, which never
+    // moves them. This is exactly the Galerkin coarse operator R A P, assembled per element.
+    //
+    // A cell whose 8 children share one stiffness (same material, same damage) needs no
+    // product: trilinear functions on the parent are exactly representable on the children,
+    // and 2x2x2 Gauss points integrate the hex8 stiffness exactly, so the result is the
+    // same element at twice the size, E * 2h * Ke. Those cells keep (Ke, scale) instead of
+    // a dense 24x24 matrix, which keeps most of each level as cheap as the voxel level.
+    // (Fixed nodes only couple to fixed coarse nodes there, which the solver ignores.)
+    const Level& F = levels_[cl - 1];
+    Level& C = levels_[cl];
+    const size_t ne = C.elemNodes.size();
+    C.elemKe.assign(ne, 0);
+    C.elemScale.assign(ne, 0);
+    C.elemDense.assign(ne, -1);
+    for (size_t ce = 0; ce < ne; ++ce) {
+        const int32_t b = C.childStart[ce], e = C.childStart[ce + 1];
+        bool same = e - b == 8;
+        const size_t f0 = size_t(C.childList[size_t(b)]);
+        for (int32_t k = b; same && k < e; ++k) {
+            const size_t fe = size_t(C.childList[size_t(k)]);
+            same = F.elemDense[fe] < 0 && F.elemKe[fe] == F.elemKe[f0] && F.elemScale[fe] == F.elemScale[f0];
+        }
+        if (same) {
+            C.elemKe[ce] = F.elemKe[f0];
+            C.elemScale[ce] = 2 * F.elemScale[f0];
+        }
+    }
+    int32_t dense = 0;
+    for (size_t ce = 0; ce < ne; ++ce)
+        if (C.elemScale[ce] == 0) C.elemDense[ce] = dense++;
+    C.elemK.resize(size_t(dense) * 576);
+
+    auto work = [&](size_t b, size_t e, unsigned) {
+        double kq[24 * 24];
+        double acc[24 * 24];
+        for (size_t ce = b; ce < e; ++ce) {
+            if (C.elemDense[ce] < 0) continue;
+            std::fill(acc, acc + 576, 0.0);
+            for (int32_t k = C.childStart[ce]; k < C.childStart[ce + 1]; ++k) {
+                const size_t fe = size_t(C.childList[size_t(k)]);
+                const double(*q)[8] = q_[F.elemOctant[fe]];
+                double qz[8][8];
+                for (int l = 0; l < 8; ++l) {
+                    const bool fx = F.fixed[size_t(F.elemNodes[fe][l])];
+                    for (int a = 0; a < 8; ++a) qz[l][a] = fx ? 0 : q[l][a];
+                }
+                // kq = K_child * (Q kron I3): kq[r][3a+d] = sum_l K[r][3l+d] q[l][a]
+                const int32_t dn = F.elemDense[fe];
+                const double* kd = dn < 0 ? ke_[F.elemKe[fe]].data() : nullptr;
+                const float* kf = dn < 0 ? nullptr : &F.elemK[size_t(dn) * 576];
+                const double s = dn < 0 ? F.elemScale[fe] : 1.0;
+                double kc[576];
+                if (kd) for (int i = 0; i < 576; ++i) kc[i] = s * kd[i];
+                else for (int i = 0; i < 576; ++i) kc[i] = double(kf[i]);
+                for (int r = 0; r < 24; ++r) {
+                    const double* kr = &kc[r * 24];
+                    double* out = &kq[r * 24];
+                    for (int i = 0; i < 24; ++i) out[i] = 0;
+                    for (int l = 0; l < 8; ++l) {
+                        const double k0 = kr[3 * l], k1 = kr[3 * l + 1], k2 = kr[3 * l + 2];
+                        for (int a = 0; a < 8; ++a) {
+                            const double w = qz[l][a];
+                            out[3 * a] += k0 * w;
+                            out[3 * a + 1] += k1 * w;
+                            out[3 * a + 2] += k2 * w;
+                        }
+                    }
+                }
+                // acc += (Q kron I3)^T kq: acc[3a+d][c] += sum_l q[l][a] kq[3l+d][c]
+                for (int l = 0; l < 8; ++l)
+                    for (int a = 0; a < 8; ++a) {
+                        const double w = qz[l][a];
+                        if (w == 0) continue;
+                        for (int d = 0; d < 3; ++d) {
+                            const double* src = &kq[(3 * l + d) * 24];
+                            double* dst = &acc[(3 * a + d) * 24];
+                            for (int c = 0; c < 24; ++c) dst[c] += w * src[c];
+                        }
+                    }
+            }
+            float* out = &C.elemK[size_t(C.elemDense[ce]) * 576];
+            for (int i = 0; i < 576; ++i) out[i] = float(acc[i]);
+        }
+    };
+    if (pool) pool->parallel_for(ne, work);
+    else work(0, ne, 0);
 }
 
 void FemSolver::matvec(const Level& L, const std::vector<double>& in, std::vector<double>& out, bool fixedRows,
                        ThreadPool* pool, double* dotWithIn) const {
-    // Two passes without write conflicts: (1) per element y_e = s_e * Ke * u_e into a
-    // scratch buffer, (2) per node, sum the rows of the elements that touch it.
+    // Two passes without write conflicts: (1) per element y_e = K_e u_e into a scratch
+    // buffer, (2) per node, sum the rows of the elements that touch it.
     const size_t ne = L.elemNodes.size(), nn = L.nodeGrid.size();
     std::vector<double>& ye = L.elemOut;
     ye.resize(ne * 24);
@@ -330,16 +445,28 @@ void FemSolver::matvec(const Level& L, const std::vector<double>& in, std::vecto
                 const double* u = &in[size_t(en[m]) * 3];
                 ue[3 * m] = u[0]; ue[3 * m + 1] = u[1]; ue[3 * m + 2] = u[2];
             }
+            // Ke is symmetric, so sum its columns scaled by u: vectorises across rows.
+            double* y = &ye[el * 24];
+            const int32_t dn = L.elemDense[el];
+            if (dn >= 0) {
+                const float* k = &L.elemK[size_t(dn) * 576];
+                float acc[24] = {};
+                for (int c = 0; c < 24; ++c) {
+                    const float uc = float(ue[c]);
+                    const float* kc = k + c * 24;
+                    for (int r = 0; r < 24; ++r) acc[r] += kc[r] * uc;
+                }
+                for (int r = 0; r < 24; ++r) y[r] = acc[r];
+                continue;
+            }
             const double* k = ke_[L.elemKe[el]].data();
             const double s = L.elemScale[el];
-            // Ke is symmetric, so sum its columns scaled by u: vectorises across rows.
             double acc[24] = {};
             for (int c = 0; c < 24; ++c) {
                 const double uc = ue[c];
                 const double* kc = k + c * 24;
                 for (int r = 0; r < 24; ++r) acc[r] += kc[r] * uc;
             }
-            double* y = &ye[el * 24];
             for (int r = 0; r < 24; ++r) y[r] = s * acc[r];
         }
     };
@@ -362,8 +489,8 @@ void FemSolver::matvec(const Level& L, const std::vector<double>& in, std::vecto
         partial[chunk] = dot;
     };
     if (pool) {
-        pool->parallel_for(ne, elems);
-        pool->parallel_for(nn, nodes);
+        pool->parallel_for(ne, elems, 128);  // an element product is ~600 multiply-adds
+        pool->parallel_for(nn, nodes, 1024);
     } else {
         elems(0, ne, 0);
         nodes(0, nn, 0);
@@ -382,19 +509,88 @@ void FemSolver::residual(Level& L, ThreadPool& pool) {
     });
 }
 
-void FemSolver::smooth(Level& L, int sweeps, bool zeroStart, ThreadPool& pool) {
-    for (int s = 0; s < sweeps; ++s) {
-        if (s == 0 && zeroStart) {
-            pool.parallel_for(L.x.size(), [&](size_t b, size_t e, unsigned) {
-                for (size_t i = b; i < e; ++i) L.x[i] = kJacobiOmega * L.diagInv[i] * L.b[i];
-            });
-            continue;
-        }
-        residual(L, pool);
-        pool.parallel_for(L.x.size(), [&](size_t b, size_t e, unsigned) {
-            for (size_t i = b; i < e; ++i) L.x[i] += kJacobiOmega * L.diagInv[i] * L.r[i];
+void FemSolver::smooth(Level& L, bool zeroStart, bool keepResidual, ThreadPool& pool) {
+    // Chebyshev iteration on D^-1 A (kChebDegree updates of x). With keepResidual,
+    // leaves L.r = L.b - A L.x up to date (one more product).
+    const size_t n = L.x.size();
+    if (zeroStart) {
+        pool.parallel_for(n, [&](size_t b, size_t e, unsigned) {
+            for (size_t i = b; i < e; ++i) {
+                L.x[i] = 0;
+                L.r[i] = L.fixed[i / 3] ? 0 : L.b[i];
+            }
         });
+    } else {
+        residual(L, pool);
     }
+    const double hi = kChebSafety * L.lambdaMax, lo = hi / kChebRatio;
+    const double theta = (hi + lo) / 2, delta = (hi - lo) / 2, sigma = theta / delta;
+    double rho = 1 / sigma;
+    L.d.resize(n);
+    L.t.resize(n);
+    pool.parallel_for(n, [&](size_t b, size_t e, unsigned) {
+        for (size_t i = b; i < e; ++i) {
+            L.d[i] = L.diagInv[i] * L.r[i] / theta;
+            L.x[i] += L.d[i];
+        }
+    });
+    for (int k = 0; k < kChebDegree; ++k) {
+        const bool last = k + 1 == kChebDegree;
+        if (last && !keepResidual) break;
+        matvec(L, L.d, L.t, false, &pool, nullptr);
+        const double rhoN = 1 / (2 * sigma - rho);
+        const double c1 = rhoN * rho, c2 = 2 * rhoN / delta;
+        pool.parallel_for(n, [&](size_t b, size_t e, unsigned) {
+            for (size_t i = b; i < e; ++i) {
+                L.r[i] -= L.t[i];
+                if (last) continue;
+                L.d[i] = c1 * L.d[i] + c2 * L.diagInv[i] * L.r[i];
+                L.x[i] += L.d[i];
+            }
+        });
+        rho = rhoN;
+    }
+}
+
+void FemSolver::estimate_lambda(size_t li, ThreadPool* pool) {
+    Level& L = levels_[li];
+    // Largest eigenvalue of D^-1 A by power iteration from a fixed pseudo-random start.
+    const size_t n = L.diagInv.size();
+    std::vector<double> v(n), w(n);
+    uint32_t h = 12345;
+    for (size_t i = 0; i < n; ++i) {
+        h = h * 1664525u + 1013904223u;
+        v[i] = L.diagInv[i] > 0 ? double(h >> 8) / double(1u << 24) - 0.5 : 0;
+    }
+    double lam = 0, nv = 0;
+    for (double x : v) nv += x * x;
+    nv = std::sqrt(nv);
+    std::vector<double> part(pool ? pool->size() : 1);
+    auto each = [&](auto&& fn) {
+        std::fill(part.begin(), part.end(), 0.0);
+        if (pool) pool->parallel_for(n, [&](size_t b, size_t e, unsigned c) { part[c] = fn(b, e); });
+        else part[0] = fn(0, n);
+        double t = 0;
+        for (double p : part) t += p;
+        return t;
+    };
+    for (int it = 0; it < kPowerIters && nv > 0; ++it) {
+        const double inv = 1 / nv;
+        each([&](size_t b, size_t e) { for (size_t i = b; i < e; ++i) v[i] *= inv; return 0.0; });
+        matvec(L, v, w, false, pool, nullptr);
+        nv = std::sqrt(each([&](size_t b, size_t e) {
+            double s2 = 0;
+            for (size_t i = b; i < e; ++i) { w[i] *= L.diagInv[i]; s2 += w[i] * w[i]; }
+            return s2;
+        }));
+        lam = nv;
+        v.swap(w);
+    }
+    // Power iteration approaches lambdaMax from below. Removing a few elements barely
+    // changes it, so keep the larger of this and the last estimate for the level.
+    if (lambdaPrev_.size() <= li) lambdaPrev_.resize(li + 1, 0.0);
+    L.lambdaMax = std::max(lam > 0 ? lam : 1.0, lambdaPrev_[li]);
+    lambdaPrev_[li] = L.lambdaMax;
 }
 
 void FemSolver::coarse_solve(Level& L, ThreadPool& pool) {
@@ -437,8 +633,7 @@ void FemSolver::vcycle(size_t l, ThreadPool& pool) {
         coarse_solve(L, pool);
         return;
     }
-    smooth(L, kSmoothSweeps, true, pool);
-    residual(L, pool);
+    smooth(L, true, true, pool);
     Level& C = levels_[l + 1];
     pool.parallel_for(C.nodeGrid.size(), [&](size_t b, size_t e, unsigned) {
         for (size_t c = b; c < e; ++c) {
@@ -464,7 +659,7 @@ void FemSolver::vcycle(size_t l, ThreadPool& pool) {
             }
         }
     });
-    smooth(L, kSmoothSweeps, false, pool);
+    smooth(L, false, false, pool);
 }
 
 void FemSolver::precondition(ThreadPool& pool) {

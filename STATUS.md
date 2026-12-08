@@ -6,7 +6,7 @@ Open items, most important first. Numbers are stable IDs, not ranks. Finished it
 |---|---|---|
 | 9 | Look over M1 in the app (`build/boomroom.exe`): cracks, art look, lab overlay views, controls, collapse feel. Only checked by scripts so far. | Playtest |
 | 14 | If the room still holds up too well after B + D: weak joints (A) or slenderness (C), from playtest round 1. | Re-test, then pick |
-| 10 | Load-path solver too slow for the budget: a full re-solve after each failure wave takes 0.6–1.5 s (up to 4 s on a near-collapse, capped at 400 iterations) against 1.5 ms per frame (§13.2). Collapses play out over seconds instead of instantly. Ideas: reuse multigrid levels between waves, solve only near the change, coarser sim grid. | Nothing yet |
+| 10 | Load-path solver still over budget. After the first pass (2026-12-08) a re-solve after a failure wave takes about 0.1–0.35 s (up to ~1 s when the structure is about to give way, where the 400-iteration cap is hit), and the undamaged room solves in ~0.25 s, against 1.5 ms per frame (§13.2). Every landing debris piece also triggers a re-solve. Next options, biggest first: run the solver on the GPU as a compute shader (changes the §13.5 "CPU sim" decision); re-solve only near the change; update the multigrid levels in place instead of rebuilding them. | Pick a direction (GPU solve needs a yes) |
 | 11 | Falling pieces drop straight down as blocks, without rotation, and do no damage when they land. Rigid-body debris and impact damage are M2 work. | Nothing yet |
 | 4 | Palette clash: glass is "cool blue-green" (§16.2) but blues are reserved for water. Pick a glass colour or narrow the water reservation. | Decision |
 | 5 | Palette has no colours for dirt, rock and fuel (§16.2). | Decision or OK to propose |
