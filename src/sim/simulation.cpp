@@ -93,10 +93,7 @@ void Simulation::step(double dt) {
         fem_.update_stiffness(world_, &pool_);
         fem_.restart(pool_);
         stiffnessDirty_ = false;
-        stressChecked_ = false;
-        solving_ = true;
-        solveWallMs_ = 0;
-        stats_.iterationsThisSolve = 0;
+        begin_solve();
     }
 
     const auto ts = Clock::now();
@@ -108,6 +105,12 @@ void Simulation::step(double dt) {
             const int n = fem_.iterate(1, tuning_.solveTolerance, pool_);
             stats_.iterationsThisSolve += n;
             stats_.totalIterations += n;
+            if (n == 0) {
+                // No progress possible (breakdown): treat like reaching the iteration cap.
+                if (!fem_.converged()) stats_.iterationsThisSolve = tuning_.maxSolveIterations;
+                break;
+            }
+            if (!fem_.converged() && stats_.iterationsThisSolve >= nextCheckpoint_) checkpoint();
         }
     }
     stats_.solveMs = ms_since(ts);
@@ -313,10 +316,46 @@ void Simulation::rebuild_topology() {
     stats_.solidVoxels = solid;
     fem_.build(world_, grounded, &pool_);
     fem_.restart(pool_);
+    begin_solve();
+}
+
+void Simulation::begin_solve() {
     stressChecked_ = false;
     solving_ = true;
     solveWallMs_ = 0;
     stats_.iterationsThisSolve = 0;
+    setStable_ = false;
+    haveSet_ = false;
+    nextCheckpoint_ = tuning_.firstSetCheck;
+}
+
+void Simulation::overloaded_voxels(std::vector<int32_t>& out) {
+    // The voxels check_stress would fail right now (same shock rule), sorted.
+    fem_.compute_stress(world_, probeStress_, pool_);
+    const float extra = shockPending_ ? tuning_.shockFactor - 1.f : 0.f;
+    const bool havePrev = util_.size() == world_.count();
+    out.clear();
+    for (size_t e = 0; e < probeStress_.size(); ++e) {
+        const int32_t v = fem_.element_voxel(e);
+        const float u = probeStress_[e].utilization;
+        const float prev = havePrev ? util_[size_t(v)] : 0.f;
+        if (u + extra * std::max(0.f, u - prev) >= 1.f) out.push_back(v);
+    }
+}
+
+void Simulation::checkpoint() {
+    // Most re-solves settle which voxels fail long before the residual reaches the
+    // tolerance, and near-broken structures may not reach it at all. So list the
+    // overloaded voxels at checkpoints; two equal, non-empty lists in a row end the solve.
+    // (An empty list never ends it early: the load view then still converges.)
+    overloaded_voxels(set_);
+    if (haveSet_ && !set_.empty() && set_ == lastSet_) {
+        setStable_ = true;
+        ++stats_.earlyChecks;
+    }
+    lastSet_.swap(set_);
+    haveSet_ = true;
+    nextCheckpoint_ = std::max(nextCheckpoint_ + 1, int(std::ceil(nextCheckpoint_ * tuning_.setCheckGrowth)));
 }
 
 void Simulation::check_stress() {

@@ -29,6 +29,11 @@ public:
         double tickBudgetMs = 8.0;      // CG time per tick on the sim thread
         int maxSolveIterations = 400;   // after this many CG iterations, check stress anyway (guess)
         float shockFactor = 2.0f;       // load multiplier for the first check after voxels fail (guess)
+        // Early check: from this many iterations on, the overloaded voxels are listed at
+        // checkpoints growing by setCheckGrowth; when two checkpoints in a row give the same,
+        // non-empty list, those voxels fail without waiting for full convergence (guess).
+        int firstSetCheck = 30;
+        float setCheckGrowth = 1.5f;
     };
 
     struct Stats {
@@ -46,6 +51,7 @@ public:
         int stressChecks = 0;           // since reset
         long long totalIterations = 0;  // since reset
         float maxUtilization = 0;
+        int earlyChecks = 0;            // stress checks made early by the stable-set rule, since reset
     };
 
     // Per-voxel values the renderer and readouts need, published by the sim thread.
@@ -97,7 +103,12 @@ private:
     void update_chunks(double dt);
     void rebuild_topology();
     void check_stress();
-    bool solve_done() const { return fem_.converged() || stats_.iterationsThisSolve >= tuning_.maxSolveIterations; }
+    bool solve_done() const {
+        return fem_.converged() || setStable_ || stats_.iterationsThisSolve >= tuning_.maxSolveIterations;
+    }
+    void begin_solve();
+    void overloaded_voxels(std::vector<int32_t>& out);
+    void checkpoint();
     void publish();
     void fail_voxel(size_t v);
 
@@ -112,6 +123,11 @@ private:
     bool topologyDirty_ = true, stiffnessDirty_ = false, stressChecked_ = false;
     bool shockPending_ = false;  // voxels failed since the last stress check
     bool solving_ = false;
+    bool setStable_ = false;        // the overloaded set stopped changing (early check)
+    int nextCheckpoint_ = 0;
+    bool haveSet_ = false;
+    std::vector<int32_t> lastSet_, set_;
+    std::vector<FemSolver::ElementStress> probeStress_;
     double solveWallMs_ = 0;
     std::vector<FemSolver::ElementStress> elemStress_;
     std::vector<float> s1_, s3_, util_, prevUtil_;

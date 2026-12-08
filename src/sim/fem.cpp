@@ -165,7 +165,11 @@ void FemSolver::build(const World& w, const std::vector<uint8_t>& active, Thread
         uGrid_.assign(gridNodes * 3, 0.f);
     }
     Level& L0 = levels_[0];
-    // Keep the old solution as the starting guess, then forget the old mesh.
+    // Keep the old solution as the starting guess, then forget the old mesh. Grid nodes
+    // that were not in the old mesh start at zero: their stored values are stale (from
+    // before they fell or failed) and far from any useful guess.
+    std::vector<uint8_t> wasIn(gridNodes, 0);
+    for (size_t n = 0; n < L0.nodeGrid.size(); ++n) wasIn[size_t(L0.nodeGrid[n])] = 1;
     for (size_t n = 0; n < L0.nodeGrid.size(); ++n) {
         const size_t gn = size_t(L0.nodeGrid[n]);
         for (int d = 0; d < 3; ++d) uGrid_[gn * 3 + d] = float(u_[n * 3 + d]);
@@ -194,9 +198,11 @@ void FemSolver::build(const World& w, const std::vector<uint8_t>& active, Thread
     const size_t nn = L.nodeGrid.size(), ndof = nn * 3;
     f_.assign(ndof, 0);
     u_.assign(ndof, 0);
-    for (size_t n = 0; n < nn; ++n)
-        if (!L.fixed[n])
-            for (int d = 0; d < 3; ++d) u_[n * 3 + d] = uGrid_[size_t(L.nodeGrid[n]) * 3 + d];
+    for (size_t n = 0; n < nn; ++n) {
+        const size_t gn = size_t(L.nodeGrid[n]);
+        if (!L.fixed[n] && wasIn[gn])
+            for (int d = 0; d < 3; ++d) u_[n * 3 + d] = uGrid_[gn * 3 + d];
+    }
     const double vol = double(kVoxelSize) * kVoxelSize * kVoxelSize;
     totalWeight_ = 0;
     for (size_t e = 0; e < elemVoxel_.size(); ++e) {
