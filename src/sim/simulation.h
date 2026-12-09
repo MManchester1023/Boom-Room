@@ -93,7 +93,21 @@ public:
         // smoothly while the solver or a topology rebuild holds the sim thread. Only with start().
         bool debrisThread = true;
         // STATUS #27a: pieces crack on hard landings (fields owned by that work; values are guesses).
+        // A piece whose impact energy in one hit is at least crackEnergyPerKg per kg of its mass
+        // (10 J/kg is about a 0.9 m drop) cracks: crackAbsorbed of that energy pays for up to
+        // crackMaxPlanes cracks (one more per crackEnergyPerKg), planes near the contact point
+        // that contain the impact direction, each along the cheapest such plane (the weakest line).
+        // A crack fails every voxel on its plane right across the piece and costs (1 - damage) *
+        // impactEnergy of each; cracking stops when the energy left cannot pay for the next one.
+        // The piece then splits into its connected parts. Pieces under
+        // crackMinVoxels never crack; a piece and its parts do not crack again for crackCooldown
+        // seconds; impactAbsorbed 0 turns cracking off too. All values are guesses.
         bool crackOnLanding = true;
+        double crackEnergyPerKg = 10.0;
+        float crackAbsorbed = 0.3f;
+        int crackMaxPlanes = 3;
+        int crackMinVoxels = 8;
+        double crackCooldown = 0.3;
         // STATUS #27b: a big piece that has just been cut off is stress-checked on its own and its
         // weak links fail before it falls (fields owned by that work; values are guesses).
         bool checkCutPieces = true;
@@ -157,7 +171,8 @@ public:
         double weakLinkMs = 0;          // time spent in it
         double lastFlowRatio = 1;       // carried / total weight at the last check
         int fragmentsSpawned = 0;
-        int piecesCracked = 0, crackFailedVoxels = 0;  // #27a
+        int piecesCracked = 0, crackFailedVoxels = 0;  // #27a: crack events that failed voxels, and those voxels
+        int landedPieces = 0, largestLanded = 0;        // pieces of 2+ voxels written back into the grid; voxels of the biggest
         int cutPiecesChecked = 0, cutFailedVoxels = 0; // #27b
         double debrisMsTotal = 0;       // rigid debris stepping (either thread)
         long long debrisTicks = 0;
@@ -241,6 +256,11 @@ private:
         bool fragment = false;
         bool landed = false;          // came to rest; waits for the sim thread to write it into the grid        // a failed voxel that flew off (counts against Tuning::maxFragments)
         std::shared_ptr<const std::vector<uint32_t>> shared;
+        // #27a: hardest hit since the last advance (J; contact point in the local frame like com,
+        // surface normal in the world frame), time left before it may crack again, cracks so far.
+        double crackEnergy = 0, crackCooldown = 0;
+        V3 crackPoint, crackNormal;
+        int cracks = 0;
     };
 
     void thread_main();
@@ -248,6 +268,13 @@ private:
     void update_chunks(double dt);
     void apply_impact(const Chunk& c);
     bool make_rigid(Chunk& c);
+    // Mass, centre of mass, inertia and contact samples of a rigid piece from a local cell grid;
+    // `order` lists the filled cells in summing order. False (c unchanged): too many samples.
+    bool setup_rigid(Chunk& c, const int dim[3], std::vector<uint32_t>& cells, const std::vector<int32_t>& order);
+    // #27a: the cells `list` of rigid piece c as a rigid piece of their own, at their place in c's pose.
+    bool build_part(const Chunk& c, const std::vector<int32_t>& list, Chunk& out);
+    void split_rigid(Chunk& c);
+    void largest_parts(const std::vector<size_t>& voxels);  // landed-piece stats of a straight piece
     // Advances a rigid piece by dt; returns true once it has come to rest and been put back in the grid.
     bool advance_rigid(Chunk& c, double dt);
     // One small step of a rigid piece; returns true if it touches something afterwards.
@@ -295,6 +322,9 @@ private:
     std::atomic<bool> debrisRunning_{false};
     std::vector<std::pair<size_t, double>> hitQueue_;
     int debrisFailed_ = 0;
+    int debrisCracked_ = 0, debrisCrackFailed_ = 0;  // #27a counts from the debris thread
+    std::vector<Chunk> crackParts_;          // parts split off while chunks_ is iterated; appended after
+    std::vector<size_t> crackWorldFails_;    // voxels of a landed straight piece cracked, failed after the loop
     double debrisMs_ = 0;
     long long debrisTicks_ = 0;
     int iteration_cap() const {
