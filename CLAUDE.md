@@ -1,4 +1,4 @@
-## Working with Mat
+﻿## Working with Mat
 
 **Firm rules**:
 
@@ -7,6 +7,8 @@
 - **Build only what was asked.** Extra mechanics from the design doc or a STATUS item's wording are Mat's
     design calls: list them at the end as "could also add: …" and wait for a yes
 	.
+- **No optimizations without measurements.** Before changing code to make it faster, measure where the time goes (profile, counters, timing a fixed scenario) and write down the number; after the change, measure again on the same scenario and keep it only if the gain is clear against run-to-run noise. Otherwise revert it and log what was measured in `changelog.md`.
+
 - **Ask before changing anything Mat has set** (names, labels, tuned numbers, behaviour), even as a side effect;
     check git history before changing a default.
 	
