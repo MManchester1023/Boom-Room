@@ -87,6 +87,18 @@ void Simulation::debris_tick(double dt) {
     ++debrisTicks_;
 }
 
+// STATUS #27a: crack a piece on a hard landing. Stub: not built yet.
+void Simulation::crack_on_landing(Chunk& c, double impactEnergy) {
+    (void)c;
+    (void)impactEnergy;
+}
+
+// STATUS #27b: stress-check a freshly cut-off piece on its own. Stub: not built yet.
+void Simulation::check_cut_piece(Chunk& c, std::vector<Chunk>& out) {
+    (void)c;
+    (void)out;
+}
+
 // Sim thread: damage from debris hits and pieces that came to rest go into the world.
 void Simulation::apply_debris_events() {
     for (auto& [v, e] : hitQueue_) hit_voxel(v, e);

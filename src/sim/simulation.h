@@ -92,6 +92,11 @@ public:
         // Rigid debris runs on its own thread at a fixed 60 Hz (STATUS #26b), so pieces keep moving
         // smoothly while the solver or a topology rebuild holds the sim thread. Only with start().
         bool debrisThread = true;
+        // STATUS #27a: pieces crack on hard landings (fields owned by that work; values are guesses).
+        bool crackOnLanding = true;
+        // STATUS #27b: a big piece that has just been cut off is stress-checked on its own and its
+        // weak links fail before it falls (fields owned by that work; values are guesses).
+        bool checkCutPieces = true;
         // A resting piece whose snapped voxels overlap something is moved to the nearest free spot
         // within this many voxels (STATUS #22); cells still blocked there are dropped. 0 = old
         // behaviour: moved straight up until free, which could put it on top of the roof.
@@ -152,6 +157,8 @@ public:
         double weakLinkMs = 0;          // time spent in it
         double lastFlowRatio = 1;       // carried / total weight at the last check
         int fragmentsSpawned = 0;
+        int piecesCracked = 0, crackFailedVoxels = 0;  // #27a
+        int cutPiecesChecked = 0, cutFailedVoxels = 0; // #27b
         double debrisMsTotal = 0;       // rigid debris stepping (either thread)
         long long debrisTicks = 0;
         int maxLandLift = 0;            // most voxels a resting piece was moved up from where it stopped
@@ -266,6 +273,11 @@ private:
     void debris_main();
     void debris_tick(double dt);        // worldMu_ held
     void apply_debris_events();         // sim thread, worldMu_ held: hits and landings
+    // #27a: called where a piece lands hard; may fail voxels and split the piece (see .cpp).
+    void crack_on_landing(Chunk& c, double impactEnergy);
+    // #27b: called in rebuild_topology for each freshly cut-off piece before make_rigid; may fail
+    // voxels of the piece and split it into several pieces (appended to out).
+    void check_cut_piece(Chunk& c, std::vector<Chunk>& out);
     void publish_debris();              // worldMu_ held
     struct WorldUnlock {                // lets go of worldMu_ for a long read-only phase
         Simulation& s;
