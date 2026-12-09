@@ -19,3 +19,4 @@ Thumbs.db
 
 # Claude local settings
 .claude/settings.local.json
+tools/playtest_logs/

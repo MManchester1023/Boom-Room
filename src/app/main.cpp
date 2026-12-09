@@ -13,6 +13,7 @@
 #include <random>
 #include <vector>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -443,6 +444,14 @@ int main(int argc, char** argv) {
         auto last = std::chrono::steady_clock::now();
         const auto start = last;
         double frameMs = 0;
+        // Opt-in live stats log for watching a playtest: set BOOM_LOG to a file path. One line per
+        // 100 ms: time, worst frame in that window, failures, pieces, sim tick and solver counters.
+        FILE* statLog = nullptr;
+        if (const char* lp = std::getenv("BOOM_LOG")) {
+            statLog = std::fopen(lp, "w");
+            if (statLog) std::fprintf(statLog, "t_s worst_frame_ms failed falling debris tick_ms rebuilds stiff_updates stress_checks iterations max_util\n");
+        }
+        double logNext = 0, worstFrame = 0;
         while (running) {
             SDL_Event e;
             while (SDL_PollEvent(&e)) {
@@ -491,6 +500,19 @@ int main(int argc, char** argv) {
             }
 
             sim.fetch(snap);
+            if (statLog) {
+                worstFrame = std::max(worstFrame, dt * 1000.0);
+                const double t = std::chrono::duration<double>(now - start).count();
+                if (t >= logNext) {
+                    const auto& st = snap.stats;
+                    std::fprintf(statLog, "%.2f %.1f %d %d %zu %.1f %d %d %d %lld %.3f\n", t, worstFrame, st.failedVoxels, st.fallingChunks,
+                                 snap.debris.size(), st.tickMs, st.rebuilds, st.stiffUpdates, st.stressChecks, st.totalIterations,
+                                 double(st.maxUtilization));
+                    std::fflush(statLog);
+                    worstFrame = 0;
+                    logNext = t + 0.1;
+                }
+            }
             if (snap.voxelVersion) {
                 static uint64_t uploaded = 0;
                 if (uploaded != snap.voxelVersion) {
