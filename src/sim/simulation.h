@@ -83,6 +83,15 @@ public:
         // Fragments (playtest round 3 #2): a voxel that fails next to open air does not just vanish, it
         // flies off as a one-voxel rigid piece (a few per wave, at most maxFragments alive, the rest
         // of the failed voxels are still deleted). All values are guesses.
+        // Spread (STATUS #14): the voxels of one failure wave are released over spreadSeconds of sim
+        // time, most overloaded first, instead of all in one tick; the re-solve waits for the last one.
+        // 0 = old behaviour. Guess.
+        double spreadSeconds = 0;  // OFF by default: 0.12 s costs 3x iterations and a 2.4x longer collapse in test 14 (see changelog); try 0.12 to see the ripple
+        // Runaway mode (STATUS #13): while the last failure wave had at least runawayWave voxels the
+        // structure is plainly collapsing, so the next solve stops after runawayIterations (instead of
+        // maxSolveIterations) and the stress check uses the cruder answer. 0 = off. Guesses.
+        int runawayWave = 0;  // OFF: measured no gain (13.5-17 s vs 14 s baseline)
+        int runawayIterations = 60;
         bool fragments = true;
         int maxFragments = 150;
         int fragmentsPerWave = 40;
@@ -216,7 +225,7 @@ private:
     void rebuild_topology();
     void check_stress();
     bool solve_done() const {
-        return fem_.converged() || setStable_ || stats_.iterationsThisSolve >= tuning_.maxSolveIterations;
+        return fem_.converged() || setStable_ || stats_.iterationsThisSolve >= iteration_cap();
     }
     void begin_solve();
     void overloaded_voxels(std::vector<int32_t>& out);
@@ -225,6 +234,14 @@ private:
     void publish();
     void fail_voxel(size_t v);
     bool spawn_fragment(size_t v);
+    void release_failures(double dt);
+    int iteration_cap() const {
+        return (tuning_.runawayWave > 0 && lastWave_ >= size_t(tuning_.runawayWave))
+                   ? std::min(tuning_.maxSolveIterations, tuning_.runawayIterations) : tuning_.maxSolveIterations;
+    }
+    size_t lastWave_ = 0;
+    std::vector<size_t> failQueue_;
+    size_t failHead_ = 0, failStride_ = 1, failTotal_ = 0;
 
     World world_;
     std::unique_ptr<GpuFem> gpu_;

@@ -82,7 +82,7 @@ void Simulation::thread_main() {
         bool idle;
         {
             std::lock_guard lk(editMu_);
-            idle = edits_.empty() && chunks_.empty() && !topologyDirty_ && !stiffnessDirty_ && stressChecked_ &&
+            idle = edits_.empty() && failQueue_.empty() && chunks_.empty() && !topologyDirty_ && !stiffnessDirty_ && stressChecked_ &&
                    pendingLanded_ == 0;
         }
         if (idle) std::this_thread::sleep_for(std::chrono::milliseconds(4));
@@ -90,9 +90,27 @@ void Simulation::thread_main() {
     }
 }
 
+// Releases the next slice of the queued failure wave. The topology rebuild (and so the next
+// solve) waits until the whole wave is out.
+void Simulation::release_failures(double dt) {
+    if (failHead_ >= failQueue_.size()) return;
+    const bool wasDirty = topologyDirty_;
+    const size_t n = std::max<size_t>(1, size_t(std::ceil(double(failTotal_) * dt / std::min(tuning_.spreadSeconds, double(failTotal_) * 0.0003))));  // small waves go out in about one tick
+    for (size_t k = 0; k < n && failHead_ < failQueue_.size(); ++k, ++failHead_) {
+        const size_t v = failQueue_[failHead_];
+        if (!world_.mat[v]) continue;
+        if (!(failHead_ % failStride_ == 0 && spawn_fragment(v))) fail_voxel(v);
+    }
+    const bool done = failHead_ >= failQueue_.size();
+    if (done) { failQueue_.clear(); failHead_ = 0; }
+    else topologyDirty_ = wasDirty;
+    shockPending_ = true;
+}
+
 void Simulation::step(double dt) {
     const auto t0 = Clock::now();
     apply_edits();
+    release_failures(dt);
     update_chunks(dt);
     // Small landed pieces wait for a batch, a forced rebuild, or the end of the collapse.
     if (pendingLanded_ > 0 && (chunks_.empty() || pendingLanded_ >= tuning_.debrisBatchVoxels)) topologyDirty_ = true;
@@ -117,7 +135,7 @@ void Simulation::step(double dt) {
         {
             // The GPU runs a few iterations per submit; never past the next checkpoint.
             const int room = std::min(nextCheckpoint_ - stats_.iterationsThisSolve,
-                                      tuning_.maxSolveIterations - stats_.iterationsThisSolve);
+                                      iteration_cap() - stats_.iterationsThisSolve);
             const int batch = fem_.on_gpu() ? std::clamp(room, 1, 8) : 1;
             const auto ti = Clock::now();
             const int n = fem_.iterate(batch, tuning_.solveTolerance, pool_);
@@ -126,7 +144,7 @@ void Simulation::step(double dt) {
             stats_.totalIterations += n;
             if (n == 0) {
                 // No progress possible (breakdown): treat like reaching the iteration cap.
-                if (!fem_.converged()) stats_.iterationsThisSolve = tuning_.maxSolveIterations;
+                if (!fem_.converged()) stats_.iterationsThisSolve = iteration_cap();
                 break;
             }
             if (!fem_.converged() && stats_.iterationsThisSolve >= nextCheckpoint_) checkpoint();
@@ -1019,8 +1037,23 @@ void Simulation::check_stress() {
     }
     // A few of the failed voxels (spread evenly over the wave) fly off as fragments, the rest vanish.
     const size_t stride = std::max<size_t>(1, failing.size() / size_t(std::max(1, tuning_.fragmentsPerWave)));
-    for (size_t i = 0; i < failing.size(); ++i)
-        if (!(i % stride == 0 && spawn_fragment(failing[i]))) fail_voxel(failing[i]);
+    if (tuning_.spreadSeconds <= 0) {
+        for (size_t i = 0; i < failing.size(); ++i)
+            if (!(i % stride == 0 && spawn_fragment(failing[i]))) fail_voxel(failing[i]);
+    } else if (!failing.empty()) {
+        // Most overloaded first; released a slice per tick by release_failures().
+        std::vector<std::pair<float, size_t>> byLoad;
+        byLoad.reserve(failing.size());
+        for (size_t v : failing) byLoad.emplace_back(-util_[v], v);
+        std::sort(byLoad.begin(), byLoad.end());
+        failQueue_.clear();
+        for (auto& pr : byLoad) failQueue_.push_back(pr.second);
+        failHead_ = 0;
+        failTotal_ = failQueue_.size();
+        failStride_ = stride;
+        shockPending_ = true;
+    }
+    lastWave_ = failing.size();
     stats_.stressMsTotal += ms_since(tsc);
 }
 
