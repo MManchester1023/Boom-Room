@@ -835,7 +835,11 @@ bool Simulation::make_rigid(Chunk& c) {
     if (!tuning_.rotatingDebris || c.voxels.empty()) return false;
     int rigidCount = 0;
     for (const Chunk& o : chunks_) rigidCount += o.rigid ? 1 : 0;
-    if (rigidCount >= tuning_.maxRigidChunks) return false;
+    if (rigidCount >= tuning_.maxRigidChunks) {
+        ++stats_.straightByCount;
+        stats_.largestStraight = std::max(stats_.largestStraight, int(c.voxels.size()));
+        return false;
+    }
     int lo[3] = {1 << 30, 1 << 30, 1 << 30}, hi[3] = {-1, -1, -1};
     for (size_t v : c.voxels) {
         int p[3];
@@ -845,7 +849,11 @@ bool Simulation::make_rigid(Chunk& c) {
     int dim[3];
     long long cellCount = 1;
     for (int a = 0; a < 3; ++a) { dim[a] = hi[a] - lo[a] + 1; cellCount *= dim[a]; }
-    if (cellCount > tuning_.maxRigidCells) return false;
+    if (cellCount > tuning_.maxRigidCells) {
+        ++stats_.straightByCells;
+        stats_.largestStraight = std::max(stats_.largestStraight, int(c.voxels.size()));
+        return false;
+    }
     const double h = kVoxelSize;
     auto local = [&](int x, int y, int z) { return x + dim[0] * (y + dim[1] * z); };
     std::vector<uint32_t> cells(size_t(cellCount), 0u);
@@ -859,7 +867,12 @@ bool Simulation::make_rigid(Chunk& c) {
         cells[size_t(l)] = uint32_t(world_.mat[v]) | (d << 8);
         order.push_back(l);
     }
-    if (!setup_rigid(c, dim, cells, order)) return false;
+    if (!setup_rigid(c, dim, cells, order)) {
+        ++stats_.straightBySamples;
+        stats_.largestStraight = std::max(stats_.largestStraight, int(c.voxels.size()));
+        return false;
+    }
+    stats_.largestRigid = std::max(stats_.largestRigid, int(c.voxels.size()));
     for (size_t v : c.voxels) {
         world_.mat[v] = MAT_AIR;
         world_.damage[v] = 0;
@@ -928,7 +941,19 @@ bool Simulation::setup_rigid(Chunk& c, const int dim[3], std::vector<uint32_t>& 
     }
     std::sort(keyed.begin(), keyed.end());
     keyed.erase(std::unique(keyed.begin(), keyed.end(), [](auto& a, auto& b) { return a.first == b.first; }), keyed.end());
-    if (int(keyed.size()) > tuning_.maxRigidSamples) return false;
+    if (int(keyed.size()) > tuning_.maxRigidSamples) {
+        if (!tuning_.subsampleContacts) return false;
+        // Keep about maxRigidSamples corners, picked by a hash of their position so the subset is
+        // spread evenly over the surface (no stripes from the sort order) and the same every run.
+        const uint64_t keepBelow = uint64_t(double(tuning_.maxRigidSamples) / double(keyed.size()) * 4294967296.0);
+        auto mix = [](uint64_t k) {
+            k ^= k >> 33; k *= 0xff51afd7ed558ccdull; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ull; k ^= k >> 33;
+            return k & 0xffffffffull;
+        };
+        keyed.erase(std::remove_if(keyed.begin(), keyed.end(), [&](const auto& kc) { return mix(uint64_t(kc.first)) >= keepBelow; }),
+                    keyed.end());
+        ++stats_.subsampledPieces;
+    }
     c.samples.clear();
     double radius = 0;
     for (auto& [key, cell] : keyed) {

@@ -62,6 +62,10 @@ public:
         int maxRigidChunks = 256;  // was 32: at 32, 22 of 51 falling pieces in the room collapse fell straight (playtest round 3 #3); needs Renderer::kMaxDebris to match
         int maxRigidCells = 200000;
         int maxRigidSamples = 3000;
+        // STATUS #28: a piece with more contact corners than maxRigidSamples keeps an even random
+        // subset of them (the same every run) and still tumbles as a rigid body, instead of falling
+        // straight through the grid. false = old behaviour.
+        bool subsampleContacts = true;
         // Local re-solve (STATUS #10): after a change, only the voxels within windowRadius of it
         // are solved again (the rest keeps its last displacements), when that is under
         // windowMaxFraction of the structure. A full solve is forced after maxWindowedRuns
@@ -184,6 +188,10 @@ public:
         double weakLinkMs = 0;          // time spent in it
         double lastFlowRatio = 1;       // carried / total weight at the last check
         int fragmentsSpawned = 0;
+        int straightByCount = 0, straightByCells = 0, straightBySamples = 0;  // pieces that fell straight, and why
+        int largestStraight = 0;        // voxels of the biggest piece that fell straight
+        int largestRigid = 0;           // voxels of the biggest rigid piece made
+        int subsampledPieces = 0;       // rigid pieces whose contact corners were thinned out
         int piecesCracked = 0, crackFailedVoxels = 0;  // #27a: crack events that failed voxels, and those voxels
         int landedPieces = 0, largestLanded = 0;        // pieces of 2+ voxels written back into the grid; voxels of the biggest
         int cutPiecesChecked = 0, cutFailedVoxels = 0; // #27b

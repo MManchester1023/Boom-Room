@@ -824,6 +824,62 @@ void test_crack_on_landing() {
     CHECK(on.largest < 288 * 3 / 4);
 }
 
+// STATUS #28: a 40x2x40 slab (well over 3000 contact corners) falls with one edge over a ledge.
+// Without subsampling it falls straight and lands whole; with it, it is a rigid body that tips.
+void test_big_pieces_tumble() {
+    struct Run {
+        int steps = 0, falling = -1, subsampled = 0, straight = 0, largestStraight = 0, largestRigid = 0;
+        size_t before = 0, after = 0, maxDebris = 0;
+        float maxAngle = 0.f;
+    };
+    auto run = [](bool subsample) {
+        Simulation sim(64, 40, 64);
+        World& w = sim.world();
+        sim.tuning().tickBudgetMs = 1e9;
+        sim.tuning().crackOnLanding = false;
+        sim.tuning().impactAbsorbed = 0.f;  // no landing damage: this test is about tumbling (as test 11)
+        sim.tuning().subsampleContacts = subsample;
+        w.fill(0, 0, 0, 63, 1, 63, MAT_CONCRETE);      // floor y 0..1
+        w.fill(44, 2, 10, 49, 4, 49, MAT_CONCRETE);    // ledge under the x = 44..49 edge of the slab
+        w.fill(10, 12, 10, 49, 13, 49, MAT_CONCRETE);  // 40x2x40 slab, floating
+        sim.structure_changed();
+        Run r;
+        r.before = solid_count(sim.world());
+        Simulation::Snapshot snap;
+        do {
+            sim.step(1.0 / 30.0);
+            ++r.steps;
+            sim.fetch(snap);
+            r.maxDebris = std::max(r.maxDebris, snap.debris.size());
+            for (const DebrisPose& d : snap.debris) r.maxAngle = std::max(r.maxAngle, quat_angle(d.quat));
+        } while ((sim.stats().fallingChunks > 0 || r.steps < 5) && r.steps < 600);
+        const auto& s = sim.stats();
+        r.falling = s.fallingChunks;
+        r.subsampled = s.subsampledPieces;
+        r.straight = s.straightBySamples;
+        r.largestStraight = s.largestStraight;
+        r.largestRigid = s.largestRigid;
+        r.after = solid_count(sim.world());
+        return r;
+    };
+    const Run off = run(false), on = run(true);
+    for (const Run* r : {&off, &on})
+        std::printf("    subsample %s: steps to rest %d, falling %d, subsampled pieces %d, straight by samples %d, largest straight %d, "
+                    "largest rigid %d, max debris %zu, max rotation %.3f rad, solid %zu -> %zu\n",
+                    r == &on ? "on " : "off", r->steps, r->falling, r->subsampled, r->straight, r->largestStraight,
+                    r->largestRigid, r->maxDebris, r->maxAngle, r->before, r->after);
+    CHECK(off.straight >= 1);
+    // Without subsampling the slab lands straight on the ledge as part of the structure; its
+    // overhang then fails under its own weight and breaks off (102 pieces measured): correct, but
+    // not what this test is about, so only check that the slab itself never became rigid.
+    CHECK(off.largestRigid < 3200);
+    CHECK(on.subsampled >= 1);
+    CHECK(on.straight == 0);
+    CHECK(on.maxAngle > 0.05f);
+    CHECK(on.falling == 0);
+    CHECK(on.after >= on.before && on.after <= on.before + on.before / 10);
+}
+
 // Probe (not a test): the room collapse of test 14, run longer, with cracking off and on, twice
 // each. Run as `sim_tests probe-crack`.
 void probe_crack() {
@@ -833,6 +889,7 @@ void probe_crack() {
             Simulation sim(128, 48, 128);
             sim.tuning().tickBudgetMs = 1e9;
             sim.tuning().crackOnLanding = crack;
+            if (const char* e = std::getenv("SUBSAMPLE")) sim.tuning().subsampleContacts = std::atoi(e) != 0;
             build_m1_room(sim.world());
             sim.structure_changed();
             sim.step(0.0);
@@ -854,10 +911,12 @@ void probe_crack() {
             }
             const auto& s = sim.stats();
             std::printf("crack %d run %d: cracked %d, crack-failed %d, landed pieces %d, largest landed %d, failed %d, "
-                        "fragments %d, rest step %d, falling %d, solid %zu, debris ms %.0f (%.0f ms)\n",
+                        "fragments %d, rest step %d, falling %d, solid %zu, debris ms %.0f (%.0f ms) | straight by count %d cells %d samples %d, largest straight %d, largest rigid %d\n",
                         int(crack), rep + 1, s.piecesCracked, s.crackFailedVoxels, s.landedPieces, s.largestLanded,
                         s.failedVoxels, s.fragmentsSpawned, rest, s.fallingChunks, solid_count(sim.world()), s.debrisMsTotal,
-                        ms_since(t0));
+                        ms_since(t0), s.straightByCount, s.straightByCells, s.straightBySamples, s.largestStraight, s.largestRigid);
+            std::printf("    subsampled pieces %d, debris ticks %lld, debris ms per tick %.3f\n", s.subsampledPieces, s.debrisTicks,
+                        s.debrisTicks ? s.debrisMsTotal / double(s.debrisTicks) : 0.0);
         }
 }
 
@@ -894,6 +953,7 @@ int main(int argc, char** argv) {
         {"18 landed rubble keeps its angle", test_land_keeps_angle},
         {"19 hard landings crack pieces", test_crack_on_landing},
         {"20 cut-off piece breaks at weak links", test_cut_piece_breaks},
+        {"21 big pieces tumble as rigid bodies", test_big_pieces_tumble},
     };
     int failed = 0;
     for (const Test& t : tests) {
