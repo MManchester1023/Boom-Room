@@ -47,6 +47,11 @@ public:
         // solves at once (guesses).
         int smallDebrisVoxels = 100;
         int debrisBatchVoxels = 1000;
+        // Impact damage (STATUS #11): when a falling piece lands, this share of its kinetic
+        // energy goes into damage, half to the piece and half to what it hits, spread evenly
+        // over the touching voxels; each voxel's damage is its share / the material's
+        // impactEnergy. 0 = landings do no damage (guess).
+        float impactAbsorbed = 0.1f;
     };
 
     struct Stats {
@@ -124,6 +129,7 @@ private:
     void thread_main();
     void apply_edits();
     void update_chunks(double dt);
+    void apply_impact(const Chunk& c);
     void rebuild_topology();
     void check_stress();
     bool solve_done() const {

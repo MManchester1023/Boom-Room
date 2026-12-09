@@ -25,6 +25,7 @@ struct Material {
     float tensile;          // Pa, strength before tearing (yield for ductile)
     FailureCriterion criterion;
     float baseColor[3];     // linear RGB for the art view
+    float impactEnergy;     // J of impact energy that destroys one voxel (guess, STATUS #11)
 };
 
 // Starting values are textbook-typical numbers, not tuned (design.md §4).

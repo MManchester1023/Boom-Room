@@ -296,6 +296,33 @@ void test_small_debris_batching() {
     CHECK(batched.solid == each.solid);
 }
 
+// A concrete block dropped from height onto a glass pane: the pane takes damage and the block
+// is not unharmed. With impactAbsorbed = 0 the same drop damages nothing.
+void test_impact_damage() {
+    auto run = [](float absorbed, int& failed, float& maxDamage) {
+        Simulation sim(16, 60, 16);
+        World& w = sim.world();
+        w.fill(0, 0, 0, 15, 0, 15, MAT_CONCRETE);
+        w.fill(4, 1, 4, 11, 1, 11, MAT_GLASS);
+        w.fill(7, 50, 7, 8, 51, 8, MAT_CONCRETE);  // 4 m up, floating
+        sim.tuning().impactAbsorbed = absorbed;
+        sim.structure_changed();
+        for (int i = 0; i < 400; ++i) sim.step(0.016);
+        failed = sim.stats().failedVoxels;
+        maxDamage = 0;
+        for (size_t v = 0; v < sim.world().count(); ++v) maxDamage = std::max(maxDamage, sim.world().damage[v]);
+        CHECK(sim.stats().fallingChunks == 0);
+    };
+    int offFailed, onFailed;
+    float offDamage, onDamage;
+    run(0.f, offFailed, offDamage);
+    run(0.1f, onFailed, onDamage);
+    std::printf("    impact off: failed %d, max damage %.3f; on: failed %d, max damage %.3f\n", offFailed, offDamage,
+                onFailed, onDamage);
+    CHECK(offFailed == 0 && offDamage == 0.f);
+    CHECK(onFailed > 0 || onDamage > 0.f);
+}
+
 struct Test {
     const char* name;
     std::function<void()> fn;
@@ -314,6 +341,7 @@ int main() {
         {"7 M1 room is stable", test_m1_room},
         {"8 GPU solve matches CPU", test_gpu_matches_cpu},
         {"9 small debris batching", test_small_debris_batching},
+        {"10 impact damage", test_impact_damage},
     };
     int failed = 0;
     for (const Test& t : tests) {

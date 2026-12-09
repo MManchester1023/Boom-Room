@@ -225,6 +225,38 @@ void Simulation::apply_edits() {
     }
 }
 
+// Landing damage (STATUS #11): tuning_.impactAbsorbed of the piece's kinetic energy is shared
+// evenly over its contact faces; half of each share damages the piece's voxel, half the voxel
+// it lands on (the ground takes its half without damage). Damage = energy / material impactEnergy.
+void Simulation::apply_impact(const Chunk& c) {
+    if (tuning_.impactAbsorbed <= 0.f || c.vy >= 0.f) return;
+    double mass = 0;
+    for (size_t v : c.voxels) mass += material(world_.mat[v]).density * double(kVoxelSize) * kVoxelSize * kVoxelSize;
+    const double absorbed = tuning_.impactAbsorbed * 0.5 * mass * double(c.vy) * c.vy;
+    std::vector<std::pair<size_t, size_t>> contacts;  // {piece voxel, voxel below or SIZE_MAX for ground}
+    for (size_t v : c.voxels) {
+        int x, y, z;
+        world_.coords(v, x, y, z);
+        if (y == 0) { contacts.emplace_back(v, SIZE_MAX); continue; }
+        const size_t b = world_.index(x, y - 1, z);
+        if (world_.mat[b] != MAT_AIR && world_.chunk[b] < 0) contacts.emplace_back(v, b);
+    }
+    if (contacts.empty()) return;
+    const double share = absorbed * 0.5 / double(contacts.size());
+    auto hit = [&](size_t v) {
+        if (!world_.mat[v]) return;
+        const float add = float(share / material(world_.mat[v]).impactEnergy);
+        world_.damage[v] = std::min(1.f, world_.damage[v] + add);
+        voxelsChanged_ = true;
+        if (world_.damage[v] >= 0.999f) fail_voxel(v);
+        else stiffnessDirty_ = true;
+    };
+    for (auto& [p, b] : contacts) {
+        hit(p);
+        if (b != SIZE_MAX) hit(b);
+    }
+}
+
 void Simulation::update_chunks(double dt) {
     const float h = kVoxelSize;
     for (size_t ci = 0; ci < chunks_.size();) {
@@ -264,8 +296,9 @@ void Simulation::update_chunks(double dt) {
             voxelsChanged_ = true;
         }
         if (landed) {
-            // Comes to rest and joins the static structure. Impact damage arrives with debris (M2).
-            for (size_t v : c.voxels) world_.chunk[v] = -1;
+            // Comes to rest and joins the static structure, after the impact has done its damage.
+            apply_impact(c);
+            for (size_t v : c.voxels) if (world_.mat[v]) world_.chunk[v] = -1;
             if (int(c.voxels.size()) < tuning_.smallDebrisVoxels) pendingLanded_ += int(c.voxels.size());
             else topologyDirty_ = true;
             voxelsChanged_ = true;
