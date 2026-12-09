@@ -55,6 +55,12 @@ public:
         float maxUtilization = 0;
         int earlyChecks = 0;            // stress checks made early by the stable-set rule, since reset
         bool gpuSolve = false;          // the current mesh is solved on the GPU
+        // Where the sim thread's time went since reset (ms), for solver tuning.
+        double buildMsTotal = 0;        // topology scan + mesh/levels build + GPU upload + restart
+        double iterateMsTotal = 0;      // CG iterations
+        double stressMsTotal = 0;       // stress checks and the early-check probes
+        int rebuilds = 0;               // mesh rebuilds since reset
+        double startResidual = 0;       // relative residual at the start of the current solve (warm start)
     };
 
     // Per-voxel values the renderer and readouts need, published by the sim thread.

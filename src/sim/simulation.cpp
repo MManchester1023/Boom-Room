@@ -93,10 +93,12 @@ void Simulation::step(double dt) {
     update_chunks(dt);
     if (topologyDirty_) rebuild_topology();
     else if (stiffnessDirty_) {
+        const auto tb = Clock::now();
         fem_.update_stiffness(world_, &pool_);
         fem_.restart(pool_);
         stiffnessDirty_ = false;
         begin_solve();
+        stats_.buildMsTotal += ms_since(tb);
     }
 
     const auto ts = Clock::now();
@@ -110,7 +112,9 @@ void Simulation::step(double dt) {
             const int room = std::min(nextCheckpoint_ - stats_.iterationsThisSolve,
                                       tuning_.maxSolveIterations - stats_.iterationsThisSolve);
             const int batch = fem_.on_gpu() ? std::clamp(room, 1, 8) : 1;
+            const auto ti = Clock::now();
             const int n = fem_.iterate(batch, tuning_.solveTolerance, pool_);
+            stats_.iterateMsTotal += ms_since(ti);
             stats_.iterationsThisSolve += n;
             stats_.totalIterations += n;
             if (n == 0) {
@@ -268,6 +272,7 @@ void Simulation::update_chunks(double dt) {
 }
 
 void Simulation::rebuild_topology() {
+    const auto tb = Clock::now();
     topologyDirty_ = false;
     stiffnessDirty_ = false;
     const size_t n = world_.count();
@@ -326,9 +331,12 @@ void Simulation::rebuild_topology() {
     fem_.build(world_, grounded, &pool_);
     fem_.restart(pool_);
     begin_solve();
+    stats_.buildMsTotal += ms_since(tb);
+    ++stats_.rebuilds;
 }
 
 void Simulation::begin_solve() {
+    stats_.startResidual = fem_.relative_residual();
     stressChecked_ = false;
     solving_ = true;
     solveWallMs_ = 0;
@@ -357,7 +365,9 @@ void Simulation::checkpoint() {
     // tolerance, and near-broken structures may not reach it at all. So list the
     // overloaded voxels at checkpoints; two equal, non-empty lists in a row end the solve.
     // (An empty list never ends it early: the load view then still converges.)
+    const auto ts = Clock::now();
     overloaded_voxels(set_);
+    stats_.stressMsTotal += ms_since(ts);
     if (haveSet_ && !set_.empty() && set_ == lastSet_) {
         setStable_ = true;
         ++stats_.earlyChecks;
@@ -371,6 +381,7 @@ void Simulation::check_stress() {
     // A voxel fails when the load it carries exceeds its strength (design.md §5.2). All
     // overloaded voxels fail together, then the structure is solved
     // again so their load moves to the neighbours, which may fail in the next wave.
+    const auto tsc = Clock::now();
     ++stats_.stressChecks;
     stressChecked_ = true;
     fem_.compute_stress(world_, elemStress_, pool_);
@@ -405,6 +416,7 @@ void Simulation::check_stress() {
         const float ue = u + extra * std::max(0.f, u - prevUtil_[v]);
         if (ue >= 1.f) fail_voxel(v);
     }
+    stats_.stressMsTotal += ms_since(tsc);
 }
 
 void Simulation::publish() {

@@ -1,7 +1,9 @@
 #include "sim/fem.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 
 #include "core/thread_pool.h"
 #include "sim/gpu_fem.h"
@@ -157,6 +159,9 @@ void FemSolver::finish_level(Level& L) {
 }
 
 void FemSolver::build(const World& w, const std::vector<uint8_t>& active, ThreadPool* pool) {
+    using PClock = std::chrono::steady_clock;
+    auto pms = [](PClock::time_point t) { return std::chrono::duration<double, std::milli>(PClock::now() - t).count(); };
+    const auto tMesh = PClock::now();
     const int gnx = w.nx + 1, gny = w.ny + 1, gnz = w.nz + 1;
     const size_t gridNodes = size_t(gnx) * gny * gnz;
     sync_u();
@@ -221,7 +226,11 @@ void FemSolver::build(const World& w, const std::vector<uint8_t>& active, Thread
     p_.assign(ndof, 0);
     ap_.assign(ndof, 0);
 
+    prof_.mesh += pms(tMesh);
+    const auto tCoarse = PClock::now();
     while (levels_.back().nodeGrid.size() > kCoarsestNodes && levels_.size() < kMaxLevels) build_coarse(levels_.size() - 1);
+    prof_.coarse += pms(tCoarse);
+    ++prof_.builds;
     update_stiffness(w, pool);
 }
 
@@ -333,20 +342,28 @@ void FemSolver::update_diag(Level& L) {
 }
 
 void FemSolver::update_stiffness(const World& w, ThreadPool* pool) {
+    using PClock = std::chrono::steady_clock;
+    auto pms = [](PClock::time_point t) { return std::chrono::duration<double, std::milli>(PClock::now() - t).count(); };
     Level& L = levels_[0];
+    auto t = PClock::now();
     for (size_t e = 0; e < elemVoxel_.size(); ++e) {
         const float dmg = w.damage[size_t(elemVoxel_[e])];
         L.elemScale[e] = double(material(elemMat_[e]).youngs) * kVoxelSize * std::max(1.0 - dmg, 0.01);
     }
     for (size_t l = 1; l < levels_.size(); ++l) galerkin(l, pool);
-    for (size_t l = 0; l < levels_.size(); ++l) {
-        update_diag(levels_[l]);
-        if (l + 1 < levels_.size()) estimate_lambda(l, pool);
-    }
+    prof_.galerkin += pms(t);
+    t = PClock::now();
+    for (size_t l = 0; l < levels_.size(); ++l) update_diag(levels_[l]);
+    prof_.diag += pms(t);
+    t = PClock::now();
+    for (size_t l = 0; l + 1 < levels_.size(); ++l) estimate_lambda(l, pool);
+    prof_.lambda += pms(t);
     converged_ = false;
     if (gpu_) {
+        t = PClock::now();
         sync_u();
         gpuActive_ = !empty() && fNorm_ > 0 && gpu_->upload(*this);
+        prof_.upload += pms(t);
     }
 }
 

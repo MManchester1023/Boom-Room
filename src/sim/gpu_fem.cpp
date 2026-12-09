@@ -56,7 +56,7 @@ enum Kernel { K_ELEM = 1, K_GATHER, K_INIT, K_RESTRICT, K_PROLONG, K_COARSE, K_C
 constexpr int S_RR = 2, S_TOL2F2 = 5, S_DONE = 12, S_ITS = 13;
 constexpr int kScalarWords = 16;
 constexpr size_t kPartialBase = 64, kPMax = 4096;
-constexpr int kCoarseIters = 60;          // as FemSolver::coarse_solve
+constexpr int kCoarseIters = 60;       // as FemSolver::coarse_solve
 constexpr float kCoarseRel2 = 1e-4f;
  constexpr int kEllSlots = 27;           // a hex-grid node touches at most 27 nodes; must match fem.comp
 constexpr int kBatch = 8;                 // CG iterations per submit when there is room
@@ -185,6 +185,8 @@ struct GpuFem::Impl {
                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         if (profiling && tags.size() < 255) {
             tags.push_back(tag + " k" + std::to_string(int(k)));
+            // Note: on the RX 6650 XT the coarsest-level solve (K_COARSE) shows up under the
+            // preceding restrict ("L<n> k4"); its own "k6" entry reads ~10 us.
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queries, uint32_t(tags.size()));
         }
     }
@@ -611,14 +613,78 @@ bool GpuFem::upload(const FemSolver& s) {
     d.scratch = alloc(maxNe * 24);
     d.words = at;
 
-    // Fill a host image.
-    std::vector<uint32_t> img(d.words, 0);
+    // Buffers (grown as needed).
+    const size_t bytes = d.words * 4;
+    if (d.arena.bytes < bytes) {
+        const size_t cap = bytes + bytes / 2;
+        d.make_buffer(d.arena, cap,
+                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+        d.make_buffer(d.staging, cap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+        VkDescriptorBufferInfo bi{d.arena.buf, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w[3] = {};
+        for (int i = 0; i < 3; ++i) {
+            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[i].dstSet = d.set;
+            w[i].dstBinding = uint32_t(i);
+            w[i].descriptorCount = 1;
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w[i].pBufferInfo = &bi;
+        }
+        vkUpdateDescriptorSets(d.dev, 3, w, 0, nullptr);
+    }
+    const size_t rbBytes = kScalarWords * 4 + d.ndof * 8;
+    if (d.readback.bytes < rbBytes)
+        d.make_buffer(d.readback, rbBytes + rbBytes / 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+
+    // Fill the staging buffer in place. Only the arrays the solve reads are written and
+    // copied (`ranges`); scratch vectors and the CG vectors other than u and f are
+    // computed on the GPU, so their words are never uploaded.
+    const auto tFill0 = Clock::now();
+    uint32_t* const img = static_cast<uint32_t*>(d.staging.map);
+    std::vector<std::pair<size_t, size_t>> ranges;  // [first word, word count)
+    auto use = [&](int32_t o, size_t words) { if (words) ranges.emplace_back(size_t(o), words); };
+    std::memset(img, 0, kPartialBase * 4);
+    use(0, kPartialBase);
     auto putf = [&](int32_t o, size_t i, double v) {
         const float f = float(v);
         std::memcpy(&img[size_t(o) + i], &f, 4);
     };
     auto puti = [&](int32_t o, size_t i, int32_t v) { std::memcpy(&img[size_t(o) + i], &v, 4); };
     auto putd = [&](int32_t o, size_t i, double v) { std::memcpy(&img[size_t(o) + 2 * i], &v, 8); };
+    use(d.ke, size_t(MAT_COUNT) * 576);
+    use(d.keD, size_t(MAT_COUNT) * 576 * 2);
+    use(d.scaleD, L0.elemNodes.size() * 2);
+    use(d.u, d.ndof * 2);
+    use(d.f, d.ndof * 2);
+    for (size_t l = 0; l < levels.size(); ++l) {
+        const auto& L = levels[l];
+        const Impl::Lv& G = d.lv[l];
+        use(G.fixed, G.nn);
+        use(G.diag, G.nn * 3);
+        if (l + 1 < levels.size()) {
+            use(G.nodes, G.ne * 8);
+            use(G.info, G.ne);
+            use(G.scale, G.ne);
+            use(G.slots, G.nn * 8);
+            use(G.pNode, G.nn * 8);
+            use(G.pW, G.nn * 8);
+            if (l > 0) use(denseAt[l], L.elemK.size());
+        }
+        if (l > 0) {
+            use(G.rStart, L.rStart.size());
+            use(G.rFine, L.rFine.size());
+            use(G.rW, L.rW.size());
+        }
+        if (l + 1 == levels.size()) {
+            use(G.ellCol, kEllSlots * G.nn);
+            use(G.ellVal, kEllSlots * G.nn * 9);
+            std::memset(&img[size_t(G.ellVal)], 0, kEllSlots * G.nn * 9 * 4);  // unused slots stay zero
+        }
+    }
     for (int m = 0; m < MAT_COUNT; ++m)
         for (size_t i = 0; i < 576; ++i) {
             putf(d.ke, size_t(m) * 576 + i, s.ke_[size_t(m)][i]);
@@ -675,44 +741,38 @@ bool GpuFem::upload(const FemSolver& s) {
     d.fNorm = s.fNorm_;
     putd(0, S_TOL2F2, -1.0);
     d.tol2f2 = -1;
+    const auto tFill1 = Clock::now();
 
-    // Buffers (grown as needed) and the copy.
-    const size_t bytes = d.words * 4;
-    if (d.arena.bytes < bytes) {
-        const size_t cap = bytes + bytes / 2;
-        d.make_buffer(d.arena, cap,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
-        d.make_buffer(d.staging, cap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
-        VkDescriptorBufferInfo bi{d.arena.buf, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet w[3] = {};
-        for (int i = 0; i < 3; ++i) {
-            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            w[i].dstSet = d.set;
-            w[i].dstBinding = uint32_t(i);
-            w[i].descriptorCount = 1;
-            w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            w[i].pBufferInfo = &bi;
+    // Copy the written ranges (sorted and merged where they touch).
+    std::sort(ranges.begin(), ranges.end());
+    std::vector<VkBufferCopy> copies;
+    size_t copied = 0;
+    for (const auto& [first, count] : ranges) {
+        if (!copies.empty() && copies.back().srcOffset + copies.back().size >= first * 4) {
+            VkBufferCopy& back = copies.back();
+            const size_t end = std::max<size_t>(back.srcOffset + back.size, (first + count) * 4);
+            copied += end - (back.srcOffset + back.size);
+            back.size = end - back.srcOffset;
+        } else {
+            copies.push_back({first * 4, first * 4, count * 4});
+            copied += count * 4;
         }
-        vkUpdateDescriptorSets(d.dev, 3, w, 0, nullptr);
     }
-    const size_t rbBytes = kScalarWords * 4 + d.ndof * 8;
-    if (d.readback.bytes < rbBytes)
-        d.make_buffer(d.readback, rbBytes + rbBytes / 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-    std::memcpy(d.staging.map, img.data(), bytes);
     vkResetCommandBuffer(d.cmdUpload, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     check(vkBeginCommandBuffer(d.cmdUpload, &bi), "begin upload");
-    VkBufferCopy c{0, 0, bytes};
-    vkCmdCopyBuffer(d.cmdUpload, d.staging.buf, d.arena.buf, 1, &c);
+    vkCmdCopyBuffer(d.cmdUpload, d.staging.buf, d.arena.buf, uint32_t(copies.size()), copies.data());
     check(vkEndCommandBuffer(d.cmdUpload), "end upload");
     d.submit(d.cmdUpload);
+    const auto tCopy1 = Clock::now();
     d.record();
     d.uploaded = true;
     uploadMs_ = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    if (std::getenv("BOOM_UPLOAD_PROFILE")) {
+        auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        std::fprintf(stderr, "[upload] words %zu, copied %zu | layout %.1f fill %.1f copy %.1f record %.1f ms\n", d.words,
+                     copied / 4, ms(t0, tFill0), ms(tFill0, tFill1), ms(tFill1, tCopy1), ms(tCopy1, Clock::now()));
+    }
     return true;
 }
 

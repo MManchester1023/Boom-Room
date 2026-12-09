@@ -48,25 +48,25 @@ const int P0 = 32;
 const int PMAX = 4096;
 int dw(int wordOffset) { return wordOffset >> 1; }
 
-shared float red[64];
-
-// Sum over the workgroup; every invocation gets the total.
-float wg_sum(float v) {
+// Sums over the workgroup; every invocation gets the total. One barrier each: consecutive
+// reductions alternate between the two buffers `buf` (0, 1, 0, ...), so a fast invocation
+// writing reduction n + 2 cannot overwrite values a slow one is still reading for n (it
+// would have to pass reduction n + 1's barrier first, which waits for all reads of n).
+shared float red[2][128];
+float wg_sum(float v, uint buf) {
     v = subgroupAdd(v);
-    barrier();
-    if (subgroupElect()) red[gl_SubgroupID] = v;
+    if (subgroupElect()) red[buf][gl_SubgroupID] = v;
     barrier();
     float s = 0;
-    for (uint k = 0; k < gl_NumSubgroups; ++k) s += red[k];
+    for (uint k = 0; k < gl_NumSubgroups; ++k) s += red[buf][k];
     return s;
 }
-vec2 wg_sum2(vec2 v) {
+vec2 wg_sum2(vec2 v, uint buf) {
     v = subgroupAdd(v);
-    barrier();
-    if (subgroupElect()) { red[2 * gl_SubgroupID] = v.x; red[2 * gl_SubgroupID + 1] = v.y; }
+    if (subgroupElect()) { red[buf][2 * gl_SubgroupID] = v.x; red[buf][2 * gl_SubgroupID + 1] = v.y; }
     barrier();
     vec2 s = vec2(0);
-    for (uint k = 0; k < gl_NumSubgroups; ++k) s += vec2(red[2 * k], red[2 * k + 1]);
+    for (uint k = 0; k < gl_NumSubgroups; ++k) s += vec2(red[buf][2 * k], red[buf][2 * k + 1]);
     return s;
 }
 bool done() { return I[S_DONE] != 0; }
@@ -302,7 +302,8 @@ void main() {
             s0 += vec2(dot(r[j], z[j]), dot(r[j], r[j]));
         }
     }
-    s0 = wg_sum2(s0);
+    uint rb = 0;  // reduction counter: picks the buffer (see wg_sum)
+    s0 = wg_sum2(s0, rb++ & 1);
     float rz = s0.x;
     const float bb = s0.y;
     if (bb > 0) {
@@ -323,7 +324,7 @@ void main() {
                 ap[j] = a;
                 pap += dot(sp[nd], a);
             }
-            pap = wg_sum(pap);
+            pap = wg_sum(pap, rb++ & 1);
             if (!(pap > 0)) break;
             const float alpha = rz / pap;
             vec2 s = vec2(0);
@@ -335,7 +336,7 @@ void main() {
                 z[j] = dg[j] * r[j];
                 s += vec2(dot(r[j], r[j]), dot(r[j], z[j]));
             }
-            s = wg_sum2(s);
+            s = wg_sum2(s, rb++ & 1);
             if (s.x < pc.c[0] * bb) break;
             const float beta = s.y / rz;
             rz = s.y;
@@ -424,7 +425,8 @@ void main() {
     if (done()) return;
     const int i = int(gl_GlobalInvocationID.x);
     if (i >= int(pc.n)) return;
-    const double beta = pc.mode == 0 ? D[S_BETA] : 0.0;
-    D[dw(pc.o[0]) + i] = double(F[pc.o[1] + i]) + beta * D[dw(pc.o[0]) + i];
+    // Mode 1 must not read p: after an upload it holds whatever the last solve left (0 * NaN is NaN).
+    if (pc.mode == 1) D[dw(pc.o[0]) + i] = double(F[pc.o[1] + i]);
+    else D[dw(pc.o[0]) + i] = double(F[pc.o[1] + i]) + D[S_BETA] * D[dw(pc.o[0]) + i];
 }
 #endif

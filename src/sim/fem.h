@@ -43,6 +43,13 @@ public:
     // Runs up to maxIters iterations; stops early once the relative residual is below tol.
     int iterate(int maxIters, double tol, ThreadPool& pool);
 
+    // Where mesh rebuilds spend their time, summed over all builds (ms), for tuning.
+    struct BuildProfile {
+        double mesh = 0, coarse = 0, galerkin = 0, diag = 0, lambda = 0, upload = 0;
+        int builds = 0;
+    };
+    const BuildProfile& build_profile() const { return prof_; }
+
     bool converged() const { return converged_; }
     double relative_residual() const { return relRes_; }
     size_t element_count() const { return elemVoxel_.size(); }
@@ -133,4 +140,5 @@ private:
     mutable bool uOnGpu_ = false;               // the GPU has newer displacements than u_
     double rz_ = 0, fNorm_ = 0, relRes_ = 1, totalWeight_ = 0;
     bool converged_ = false;
+    BuildProfile prof_;
 };
