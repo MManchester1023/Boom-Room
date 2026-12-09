@@ -362,7 +362,9 @@ void test_rigid_tumbling() {
                 maxAngle, maxPieces, before, after);
     CHECK(maxAngle > 0.05f);
     CHECK(sim.stats().fallingChunks == 0);
-    CHECK(after == before);
+    // Written back at its resting angle (STATUS #23), a 1-voxel-thin slanted beam needs a few extra
+    // staircase cells to stay face-connected (measured 547 -> 549): no voxel lost, a few added.
+    CHECK(after >= before && after <= before + 3);  // beam has 8 voxels: up to ~30% added
     bool restarted = false;
     for (int i = 0; i < 30; ++i) {
         sim.step(0.016);
@@ -669,6 +671,76 @@ void test_fragments() {
     CHECK(std::fabs(double(on.failed) - off.failed) <= 0.3 * std::max(on.failed, off.failed));
 }
 
+// A 12x2x2 bar falls with its left end over a tall ledge and the rest over open floor, so it
+// tips and rests slanted between ledge and floor. Run with the old 24-orientation write-back and
+// with the exact-angle one: nothing may be lost or bloated and the new voxels must stay slanted.
+void test_land_keeps_angle() {
+    struct Run {
+        int falling = -1, steps = 0, maxLift = 0, tilt = 0;
+        long long in = 0, out = 0;
+        size_t added = 0;
+    };
+    auto run = [](bool keep) {
+        Simulation sim(24, 40, 16);
+        World& w = sim.world();
+        sim.tuning().tickBudgetMs = 1e9;
+        sim.tuning().rotatingDebris = true;
+        sim.tuning().landKeepAngle = keep;
+        sim.tuning().impactAbsorbed = 0.f;
+        w.fill(0, 0, 0, 23, 1, 15, MAT_CONCRETE);    // slab y 0..1
+        w.fill(3, 2, 7, 5, 7, 10, MAT_CONCRETE);     // ledge 3x6x4 on top of the slab
+        sim.structure_changed();
+        std::vector<char> was(w.count());
+        for (size_t v = 0; v < w.count(); ++v) was[v] = w.mat[v] != MAT_AIR;
+        w.fill(3, 14, 8, 14, 15, 9, MAT_CONCRETE);   // bar 12x2x2 along x, x 3..5 over the ledge
+        sim.structure_changed();
+        Run r;
+        do {
+            sim.step(1.0 / 30.0);
+            ++r.steps;
+        } while (sim.stats().fallingChunks > 0 && r.steps < 600);
+        r.falling = sim.stats().fallingChunks;
+        r.maxLift = sim.stats().maxLandLift;
+        r.in = sim.stats().landVoxelsIn;
+        r.out = sim.stats().landVoxelsOut;
+        // New voxels: mean y over the 3 lowest-x and the 3 highest-x columns that hold any.
+        std::vector<double> sumY(w.nx, 0.0);
+        std::vector<int> cnt(w.nx, 0);
+        for (int z = 0; z < w.nz; ++z)
+            for (int y = 0; y < w.ny; ++y)
+                for (int x = 0; x < w.nx; ++x)
+                    if (w.solid(x, y, z) && !was[w.index(x, y, z)]) {
+                        sumY[x] += y;
+                        ++cnt[x];
+                        ++r.added;
+                    }
+        std::vector<int> cols;
+        for (int x = 0; x < w.nx; ++x)
+            if (cnt[x] > 0) cols.push_back(x);
+        if (cols.size() >= 6) {
+            auto mean = [&](size_t a, size_t b) {
+                double s = 0, n = 0;
+                for (size_t i = a; i < b; ++i) { s += sumY[cols[i]]; n += cnt[cols[i]]; }
+                return s / n;
+            };
+            r.tilt = int(std::lround(std::fabs(mean(0, 3) - mean(cols.size() - 3, cols.size()))));
+        }
+        return r;
+    };
+    const Run off = run(false), on = run(true);
+    std::printf("    keepAngle off: steps %d, falling %d, landed in %lld out %lld, added %zu, max lift %d, end-to-end tilt %d voxels\n",
+                off.steps, off.falling, off.in, off.out, off.added, off.maxLift, off.tilt);
+    std::printf("    keepAngle on:  steps %d, falling %d, landed in %lld out %lld, added %zu, max lift %d, end-to-end tilt %d voxels\n",
+                on.steps, on.falling, on.in, on.out, on.added, on.maxLift, on.tilt);
+    CHECK(off.falling == 0);
+    CHECK(on.falling == 0);
+    CHECK(on.out >= on.in);
+    CHECK(double(on.out) <= 1.6 * double(on.in));
+    CHECK(on.tilt >= 2);
+    CHECK(off.maxLift <= 4);
+    CHECK(on.maxLift <= 4);
+}
+
 struct Test {
     const char* name;
     std::function<void()> fn;
@@ -695,6 +767,7 @@ int main() {
         {"15 local solve matches full solve", test_local_matches_full},
         {"16 edit gate skips only harmless edits", test_edit_gate},
         {"17 failed voxels fly off as fragments", test_fragments},
+        {"18 landed rubble keeps its angle", test_land_keeps_angle},
     };
     int failed = 0;
     for (const Test& t : tests) {

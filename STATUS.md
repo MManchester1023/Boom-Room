@@ -4,7 +4,6 @@ Open items, most important first. Numbers are stable IDs, not ranks. Finished it
 
 | # | Item | Needs from owner |
 |---|---|---|
-| 23 | Rubble changes shape when it lands (round 4 #2): snapped to the nearest axis-aligned orientation. Fix (a) write back at the real pose, or (b) keep landed pieces rigid (#20). | (a) or (b)? |
 | 24 | Unsupported parts should fall first (round 4 #3): overhangs still joined sideways wait for the stress solve; each wave fails voxels everywhere at once. Proposal: release voxels with nothing below first. | Which part went in the wrong order? |
 | 25 | A rigid piece can stay "falling" for seconds without resting (round 4 #4, from the stats log). Small. | — |
 | 20 | Pieces stop being physical after landing (round 3 #3), what is left after the 2026-12-09 build (more pieces rigid, fragments): a rigid piece that has rested 0.2 s is snapped to the grid and becomes static voxels, so it cannot slide, topple or be pushed; nothing splits on a hard impact (landing damage is 10% of the energy, a guess); no spin from where a piece broke off; pieces do not collide with each other in flight. Not built. | Which of these matters most? |

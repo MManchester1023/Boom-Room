@@ -647,6 +647,41 @@ void Simulation::land_rigid(Chunk& c) {
                 out.push_back({int(std::lround(a[0] + shift[0])), int(std::lround(a[1] + shift[1])),
                                int(std::lround(a[2] + shift[2])), pk});
             }
+    stats_.landVoxelsIn += long(out.size());
+    if (tuning_.landKeepAngle && !out.empty()) {
+        // Rasterize the piece at its real pose: every voxel centre goes to the cell it lies in
+        // (forward), plus every cell whose centre lies inside a voxel of the piece (inverse), so a
+        // tilted piece gets neither holes nor lost voxels. Forward cells keep their own material.
+        out.clear();
+        const M3 Rt = transpose(R);
+        for (int z = 0; z < c.dim[2]; ++z)
+            for (int y = 0; y < c.dim[1]; ++y)
+                for (int x = 0; x < c.dim[0]; ++x) {
+                    const uint32_t pk = c.cells[size_t(x + c.dim[0] * (y + c.dim[1] * z))];
+                    if (!(pk & 0xff)) continue;
+                    const V3 w = c.pos + R * (V3{(x + 0.5) * h, (y + 0.5) * h, (z + 0.5) * h} - c.com);
+                    out.push_back({int(std::floor(w.x / h)), int(std::floor(w.y / h)), int(std::floor(w.z / h)), pk});
+                }
+        int blo[3] = {1 << 30, 1 << 30, 1 << 30}, bhi[3] = {-(1 << 30), -(1 << 30), -(1 << 30)};
+        for (const Cell& k : out) {
+            blo[0] = std::min(blo[0], k.x - 1); bhi[0] = std::max(bhi[0], k.x + 1);
+            blo[1] = std::min(blo[1], k.y - 1); bhi[1] = std::max(bhi[1], k.y + 1);
+            blo[2] = std::min(blo[2], k.z - 1); bhi[2] = std::max(bhi[2], k.z + 1);
+        }
+        for (int Z = blo[2]; Z <= bhi[2]; ++Z)
+            for (int Y = blo[1]; Y <= bhi[1]; ++Y)
+                for (int X = blo[0]; X <= bhi[0]; ++X) {
+                    const V3 l = Rt * (V3{(X + 0.5) * h, (Y + 0.5) * h, (Z + 0.5) * h} - c.pos) + c.com;
+                    const int lx = int(std::floor(l.x / h)), ly = int(std::floor(l.y / h)), lz = int(std::floor(l.z / h));
+                    if (lx < 0 || ly < 0 || lz < 0 || lx >= c.dim[0] || ly >= c.dim[1] || lz >= c.dim[2]) continue;
+                    const uint32_t pk = c.cells[size_t(lx + c.dim[0] * (ly + c.dim[1] * lz))];
+                    if (pk & 0xff) out.push_back({X, Y, Z, pk});
+                }
+        auto key = [](const Cell& k) { return (int64_t(k.x + 4096) << 26) | (int64_t(k.y + 4096) << 13) | int64_t(k.z + 4096); };
+        std::stable_sort(out.begin(), out.end(), [&](const Cell& a, const Cell& b) { return key(a) < key(b); });
+        out.erase(std::unique(out.begin(), out.end(), [&](const Cell& a, const Cell& b) { return key(a) == key(b); }), out.end());
+    }
+    stats_.landVoxelsOut += long(out.size());
     c.voxels.clear();
     if (out.empty()) return;
     int dx = 0, dy = 0, dz = 0;
