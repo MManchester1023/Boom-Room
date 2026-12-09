@@ -120,6 +120,7 @@ void test_cantilever() {
 void test_falling_block() {
     Simulation sim(16, 40, 16);
     World& w = sim.world();
+    sim.tuning().crackOnLanding = false;  // this test checks the block lands whole; cracking is test 19
     w.fill(0, 0, 0, 15, 0, 15, MAT_CONCRETE);
     w.fill(6, 20, 6, 8, 22, 8, MAT_CONCRETE);
     sim.structure_changed();
@@ -380,6 +381,7 @@ void test_rotation_off() {
     w.fill(0, 0, 0, 15, 0, 15, MAT_CONCRETE);
     w.fill(6, 20, 6, 8, 22, 8, MAT_CONCRETE);
     sim.tuning().rotatingDebris = false;
+    sim.tuning().crackOnLanding = false;  // the old path keeps every voxel; cracking is test 19
     sim.structure_changed();
     const size_t before = solid_count(sim.world());
     Simulation::Snapshot snap;
@@ -781,6 +783,84 @@ void test_cut_piece_breaks() {
     CHECK(on.largest >= 900 && on.largest < 1345);      // block B comes away mostly whole
 }
 
+// STATUS #27a: a 12x2x12 concrete slab dropped flat from 3 m onto a concrete floor cracks into
+// several pieces with crackOnLanding on, and lands as one piece with it off.
+void test_crack_on_landing() {
+    struct Run {
+        int cracked = 0, crackFailed = 0, landed = 0, largest = 0, maxDebris = 0, falling = -1, steps = 0;
+    };
+    auto run = [](bool crack) {
+        Simulation sim(32, 50, 32);
+        World& w = sim.world();
+        sim.tuning().tickBudgetMs = 1e9;
+        sim.tuning().crackOnLanding = crack;
+        w.fill(0, 0, 0, 31, 1, 31, MAT_CONCRETE);      // floor y 0..1
+        w.fill(10, 32, 10, 21, 33, 21, MAT_CONCRETE);  // slab 3 m above the floor, floating
+        sim.structure_changed();
+        Run r;
+        Simulation::Snapshot snap;
+        do {
+            sim.step(1.0 / 30.0);
+            ++r.steps;
+            sim.fetch(snap);
+            r.maxDebris = std::max(r.maxDebris, int(snap.debris.size()));
+        } while ((sim.stats().fallingChunks > 0 || r.steps < 5) && r.steps < 600);
+        r.cracked = sim.stats().piecesCracked;
+        r.crackFailed = sim.stats().crackFailedVoxels;
+        r.landed = sim.stats().landedPieces;
+        r.largest = sim.stats().largestLanded;
+        r.falling = sim.stats().fallingChunks;
+        return r;
+    };
+    const Run off = run(false), on = run(true);
+    for (const Run* r : {&off, &on})
+        std::printf("    crack %s: cracked %d, crack-failed voxels %d, landed pieces %d, largest %d voxels, max in flight %d, steps %d\n",
+                    r == &on ? "on " : "off", r->cracked, r->crackFailed, r->landed, r->largest, r->maxDebris, r->steps);
+    CHECK(off.falling == 0 && on.falling == 0);
+    CHECK(off.cracked == 0 && off.crackFailed == 0);
+    CHECK(off.landed == 1 && off.largest == 288);
+    CHECK(on.cracked >= 1 && on.crackFailed > 0);
+    CHECK(on.landed >= 2 && on.maxDebris >= 2);
+    CHECK(on.largest < 288 * 3 / 4);
+}
+
+// Probe (not a test): the room collapse of test 14, run longer, with cracking off and on, twice
+// each. Run as `sim_tests probe-crack`.
+void probe_crack() {
+    for (int rep = 0; rep < 2; ++rep)
+        for (bool crack : {false, true}) {
+            const auto t0 = Clock::now();
+            Simulation sim(128, 48, 128);
+            sim.tuning().tickBudgetMs = 1e9;
+            sim.tuning().crackOnLanding = crack;
+            build_m1_room(sim.world());
+            sim.structure_changed();
+            sim.step(0.0);
+            sim.step(0.0);
+            sim.world().fill(20, 2, 22, 21, 31, 101, MAT_AIR);
+            sim.world().fill(102, 2, 22, 103, 31, 101, MAT_AIR);
+            sim.world().fill(22, 2, 20, 101, 31, 21, MAT_AIR);
+            sim.structure_changed();
+            int rest = -1, calm = 0;
+            bool seenFalling = false;
+            for (int i = 0; i < 1500; ++i) {
+                sim.step(1.0 / 30.0);
+                if (sim.stats().fallingChunks > 0) {
+                    seenFalling = true;
+                    calm = 0;
+                } else if (seenFalling && ++calm == 30 && rest < 0) {
+                    rest = i - 29;
+                }
+            }
+            const auto& s = sim.stats();
+            std::printf("crack %d run %d: cracked %d, crack-failed %d, landed pieces %d, largest landed %d, failed %d, "
+                        "fragments %d, rest step %d, falling %d, solid %zu, debris ms %.0f (%.0f ms)\n",
+                        int(crack), rep + 1, s.piecesCracked, s.crackFailedVoxels, s.landedPieces, s.largestLanded,
+                        s.failedVoxels, s.fragmentsSpawned, rest, s.fallingChunks, solid_count(sim.world()), s.debrisMsTotal,
+                        ms_since(t0));
+        }
+}
+
 struct Test {
     const char* name;
     std::function<void()> fn;
@@ -788,7 +868,11 @@ struct Test {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "probe-crack") {
+        probe_crack();
+        return 0;
+    }
     const std::vector<Test> tests = {
         {"1 load conservation", test_load_conservation},
         {"2 column base stress", test_column_base_stress},
@@ -808,6 +892,7 @@ int main() {
         {"16 edit gate skips only harmless edits", test_edit_gate},
         {"17 failed voxels fly off as fragments", test_fragments},
         {"18 landed rubble keeps its angle", test_land_keeps_angle},
+        {"19 hard landings crack pieces", test_crack_on_landing},
         {"20 cut-off piece breaks at weak links", test_cut_piece_breaks},
     };
     int failed = 0;

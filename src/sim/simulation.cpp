@@ -20,6 +20,94 @@ using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
 }
+
+// #27a: a voxel of a piece that cracks, at its centre p (m) in whatever frame the crack is given in.
+struct CrackCell {
+    V3 p;
+    uint8_t mat;
+    float dmg;
+    bool failed = false;
+};
+
+double hash01(uint32_t x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x / 4294967296.0;
+}
+
+// Up to `planes` cracks near `point`, each along a plane that contains the impact normal n. A crack
+// fails every voxel its plane passes through, right across the piece, and costs (1 - damage) *
+// impactEnergy of each of those voxels' material. Cracks run along the weakest line: each one takes
+// the cheapest of 12 directions around n (from a random start angle) and 5 offsets (0, +-2, +-4
+// voxels from the point), at least 30 degrees off the cracks before it, that leaves voxels on both
+// sides. Cracks are paid in turn from `budget` (J); once the cheapest costs more than is left, the
+// cracking stops. Returns the voxels failed.
+int crack_cells(std::vector<CrackCell>& cells, V3 point, V3 n, double budget, int planes, uint32_t seed) {
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr int kAngles = 12;
+    constexpr int kOffsets[5] = {0, 2, -2, 4, -4};
+    const double h = kVoxelSize;
+    const double nl = length(n);
+    if (nl <= 0 || planes <= 0 || budget <= 0) return 0;
+    n = n * (1.0 / nl);
+    V3 t1 = cross(n, std::fabs(n.x) < 0.9 ? V3{1, 0, 0} : V3{0, 1, 0});
+    t1 = t1 * (1.0 / length(t1));
+    const V3 t2 = cross(n, t1);
+    const double th0 = hash01(seed) * kPi;
+    int failed = 0;
+    double left = budget;
+    std::vector<int> used;  // direction indices of the cracks so far
+    for (int k = 0; k < planes; ++k) {
+        double bestCost = 1e300;
+        int bestJ = -1;
+        V3 bestM, bestO;
+        double bestHalf = 0;
+        for (int j = 0; j < kAngles; ++j) {
+            bool tooClose = false;
+            for (int u : used) tooClose = tooClose || std::min((j - u + kAngles) % kAngles, (u - j + kAngles) % kAngles) < kAngles / 6;
+            if (tooClose) continue;
+            const double th = th0 + j * kPi / kAngles;
+            const V3 m = t1 * std::cos(th) + t2 * std::sin(th);  // plane normal
+            // The thinnest band of voxels that still leaves no face-connected path across: centres
+            // within [-w/2, w/2) of the plane, w = the largest component of m times the voxel size
+            // (one face step changes the distance by at most w, so it cannot jump the band).
+            const double half = 0.5 * std::max({std::fabs(m.x), std::fabs(m.y), std::fabs(m.z)}) * h;
+            for (int s : kOffsets) {
+                const V3 o = point + m * ((s + 0.01) * h);  // 0.01: off exact voxel boundaries
+                double cost = 0;
+                bool below = false, above = false, any = false;
+                for (const CrackCell& cl : cells) {
+                    if (cl.failed) continue;
+                    const double d = dot(cl.p - o, m);
+                    if (d < -half) below = true;
+                    else if (d >= half) above = true;
+                    else {
+                        any = true;
+                        cost += (1.0 - std::min(1.f, cl.dmg)) * material(cl.mat).impactEnergy;
+                    }
+                }
+                if (any && below && above && cost < bestCost) {
+                    bestCost = cost;
+                    bestJ = j;
+                    bestM = m;
+                    bestO = o;
+                    bestHalf = half;
+                }
+            }
+        }
+        if (bestJ < 0 || bestCost > left) break;
+        left -= bestCost;
+        used.push_back(bestJ);
+        for (CrackCell& cl : cells) {
+            if (cl.failed) continue;
+            const double d = dot(cl.p - bestO, bestM);
+            if (d >= -bestHalf && d < bestHalf) {
+                cl.failed = true;
+                ++failed;
+            }
+        }
+    }
+    return failed;
+}
 }  // namespace
 
 Simulation::Simulation(int nx, int ny, int nz) {
@@ -83,14 +171,170 @@ void Simulation::debris_tick(double dt) {
     const auto t = Clock::now();
     for (Chunk& c : chunks_)
         if (c.rigid && !c.landed && advance_rigid(c, dt)) c.landed = true;
+    for (Chunk& p : crackParts_) chunks_.push_back(std::move(p));  // pieces split off by cracks
+    crackParts_.clear();
     debrisMs_ += ms_since(t);
     ++debrisTicks_;
 }
 
-// STATUS #27a: crack a piece on a hard landing. Stub: not built yet.
+// STATUS #27a: a piece cracks on a hard landing (see Tuning::crackOnLanding). A rigid piece (debris
+// thread or sim thread, worldMu_ held, never writes world_) clears the failed cells and splits into
+// its connected parts, each a rigid piece of its own (new ones go to crackParts_). A big piece that
+// fell straight (sim thread) has just joined the grid: its failed voxels go to crackWorldFails_ and
+// the next topology rebuild sees the parts. The contact point and normal come from the piece:
+// recorded by rigid_substep for a rigid one, the voxels resting on something for a straight one.
 void Simulation::crack_on_landing(Chunk& c, double impactEnergy) {
-    (void)c;
-    (void)impactEnergy;
+    // impactAbsorbed 0 means landings do no damage at all, cracks included.
+    if (!tuning_.crackOnLanding || tuning_.impactAbsorbed <= 0.f || impactEnergy <= 0 || c.crackCooldown > 0) return;
+    const double h = kVoxelSize;
+    std::vector<CrackCell> cc;
+    std::vector<size_t> where;  // local cell (rigid) or world voxel (straight) of each crack cell
+    double mass = 0;
+    V3 point, normal{0, 1, 0};
+    if (c.rigid) {
+        mass = c.mass;
+        if (impactEnergy < tuning_.crackEnergyPerKg * mass) return;
+        for (int z = 0; z < c.dim[2]; ++z)
+            for (int y = 0; y < c.dim[1]; ++y)
+                for (int x = 0; x < c.dim[0]; ++x) {
+                    const size_t l = size_t(x + c.dim[0] * (y + c.dim[1] * z));
+                    const uint32_t pk = c.cells[l];
+                    if (!(pk & 0xff)) continue;
+                    cc.push_back({V3{(x + 0.5) * h, (y + 0.5) * h, (z + 0.5) * h}, uint8_t(pk & 0xff), float((pk >> 8) & 0xff) / 255.f});
+                    where.push_back(l);
+                }
+        point = c.crackPoint;
+        normal = transpose(to_matrix(c.q)) * c.crackNormal;  // into the piece's frame
+    } else {
+        int contacts = 0;
+        for (size_t v : c.voxels) {
+            if (!world_.mat[v]) continue;
+            int x, y, z;
+            world_.coords(v, x, y, z);
+            mass += material(world_.mat[v]).density * h * h * h;
+            const V3 p{(x + 0.5) * h, (y + 0.5) * h, (z + 0.5) * h};
+            cc.push_back({p, world_.mat[v], world_.damage[v]});
+            where.push_back(v);
+            if (y == 0 || (world_.mat[world_.index(x, y - 1, z)] && world_.chunk[world_.index(x, y - 1, z)] < 0)) {
+                point = point + p;
+                ++contacts;
+            }
+        }
+        if (contacts == 0 || mass <= 0 || impactEnergy < tuning_.crackEnergyPerKg * mass) return;
+        point = point * (1.0 / contacts);
+    }
+    if (int(cc.size()) < tuning_.crackMinVoxels) return;
+    c.crackCooldown = tuning_.crackCooldown;
+    const int planes = std::clamp(int(impactEnergy / (tuning_.crackEnergyPerKg * mass)), 1, std::max(1, tuning_.crackMaxPlanes));
+    const uint32_t seed = uint32_t(c.id) * 2654435761u + uint32_t(c.cracks++) * 40503u;
+    const int failed = crack_cells(cc, point, normal, double(tuning_.crackAbsorbed) * impactEnergy, planes, seed);
+    if (failed == 0) return;
+    if (c.rigid) {
+        for (size_t i = 0; i < cc.size(); ++i)
+            if (cc[i].failed) c.cells[where[i]] = 0;
+        c.cellsDirty = true;
+        ++debrisCracked_;
+        debrisCrackFailed_ += failed;
+        debrisFailed_ += failed;
+        split_rigid(c);
+    } else {
+        for (size_t i = 0; i < cc.size(); ++i)
+            if (cc[i].failed) crackWorldFails_.push_back(where[i]);
+        ++stats_.piecesCracked;
+        stats_.crackFailedVoxels += failed;
+    }
+}
+
+// The cells `list` (local indices of c) as a rigid piece of their own in c's pose, moving with
+// c's velocity at their centre of mass.
+bool Simulation::build_part(const Chunk& c, const std::vector<int32_t>& list, Chunk& out) {
+    const double h = kVoxelSize;
+    int lo[3] = {1 << 30, 1 << 30, 1 << 30}, hi[3] = {-1, -1, -1};
+    for (int32_t l : list) {
+        const int p[3] = {l % c.dim[0], (l / c.dim[0]) % c.dim[1], l / (c.dim[0] * c.dim[1])};
+        for (int a = 0; a < 3; ++a) { lo[a] = std::min(lo[a], p[a]); hi[a] = std::max(hi[a], p[a]); }
+    }
+    const int dim[3] = {hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1};
+    std::vector<uint32_t> cells(size_t(dim[0]) * dim[1] * dim[2], 0u);
+    std::vector<int32_t> order;
+    order.reserve(list.size());
+    for (int32_t l : list) {
+        const int x = l % c.dim[0] - lo[0], y = (l / c.dim[0]) % c.dim[1] - lo[1], z = l / (c.dim[0] * c.dim[1]) - lo[2];
+        const int32_t nl = x + dim[0] * (y + dim[1] * z);
+        cells[size_t(nl)] = c.cells[size_t(l)];
+        order.push_back(nl);
+    }
+    if (!setup_rigid(out, dim, cells, order)) return false;
+    const V3 r = to_matrix(c.q) * (V3{lo[0] * h, lo[1] * h, lo[2] * h} + out.com - c.com);
+    out.pos = c.pos + r;
+    out.q = c.q;
+    out.v = c.v + cross(c.w, r);
+    out.w = c.w;
+    out.restTime = 0;
+    out.age = c.age;
+    out.crackCooldown = c.crackCooldown;
+    out.cracks = c.cracks;
+    return true;
+}
+
+// After a crack: the piece's face-connected parts become separate rigid pieces (the biggest keeps
+// c's id). Parts beyond maxRigidChunks, or with too many contact samples, stay with the biggest.
+void Simulation::split_rigid(Chunk& c) {
+    const int nx = c.dim[0], ny = c.dim[1], nz = c.dim[2];
+    const size_t N = c.cells.size();
+    std::vector<uint8_t> seen(N, 0);
+    std::vector<std::vector<int32_t>> parts;
+    for (size_t s = 0; s < N; ++s) {
+        if (seen[s] || !(c.cells[s] & 0xff)) continue;
+        parts.emplace_back();
+        std::vector<int32_t>& part = parts.back();
+        std::vector<int32_t> stack{int32_t(s)};
+        seen[s] = 1;
+        while (!stack.empty()) {
+            const int32_t l = stack.back();
+            stack.pop_back();
+            part.push_back(l);
+            const int x = l % nx, y = (l / nx) % ny, z = l / (nx * ny);
+            const int nb[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+            for (auto& d : nb) {
+                const int a = x + d[0], b = y + d[1], e = z + d[2];
+                if (a < 0 || b < 0 || e < 0 || a >= nx || b >= ny || e >= nz) continue;
+                const size_t u = size_t(a + nx * (b + ny * e));
+                if (seen[u] || !(c.cells[u] & 0xff)) continue;
+                seen[u] = 1;
+                stack.push_back(int32_t(u));
+            }
+        }
+    }
+    if (parts.empty()) {  // nothing left: an empty piece writes nothing when it lands
+        c.landed = true;
+        return;
+    }
+    std::stable_sort(parts.begin(), parts.end(), [](const auto& a, const auto& b) { return a.size() > b.size(); });
+    int rigidCount = int(crackParts_.size());
+    for (const Chunk& o : chunks_) rigidCount += o.rigid ? 1 : 0;
+    int room = tuning_.maxRigidChunks - rigidCount;
+    std::vector<int32_t> keep = parts[0];
+    std::vector<Chunk> split;
+    for (size_t k = 1; k < parts.size(); ++k) {
+        Chunk p;
+        if (room > 0 && build_part(c, parts[k], p)) {
+            split.push_back(std::move(p));
+            --room;
+        } else {
+            keep.insert(keep.end(), parts[k].begin(), parts[k].end());
+        }
+    }
+    Chunk body;
+    // Too many contact samples for the rest: keep the old body (cleared cells and all), no split.
+    if (!build_part(c, keep, body)) return;
+    body.id = c.id;
+    body.voxels = std::move(c.voxels);
+    c = std::move(body);
+    for (Chunk& p : split) {
+        p.id = nextChunkId_++;
+        crackParts_.push_back(std::move(p));
+    }
 }
 
 // STATUS #27b: stress-check a freshly cut-off piece on its own, before it falls. The piece is
@@ -242,10 +486,17 @@ void Simulation::apply_debris_events() {
     hitQueue_.clear();
     stats_.failedVoxels += debrisFailed_;
     debrisFailed_ = 0;
+    stats_.piecesCracked += debrisCracked_;
+    stats_.crackFailedVoxels += debrisCrackFailed_;
+    debrisCracked_ = debrisCrackFailed_ = 0;
     for (size_t ci = 0; ci < chunks_.size();) {
         Chunk& c = chunks_[ci];
         if (!c.landed) { ++ci; continue; }
         land_rigid(c);
+        if (c.voxels.size() >= 2) {
+            ++stats_.landedPieces;
+            stats_.largestLanded = std::max(stats_.largestLanded, int(c.voxels.size()));
+        }
         if (int(c.voxels.size()) < tuning_.smallDebrisVoxels) pendingLanded_ += int(c.voxels.size());
         else topologyDirty_ = true;
         voxelsChanged_ = true;
@@ -598,26 +849,54 @@ bool Simulation::make_rigid(Chunk& c) {
     const double h = kVoxelSize;
     auto local = [&](int x, int y, int z) { return x + dim[0] * (y + dim[1] * z); };
     std::vector<uint32_t> cells(size_t(cellCount), 0u);
-    double mass = 0;
-    V3 com;
+    std::vector<int32_t> order;
+    order.reserve(c.voxels.size());
     for (size_t v : c.voxels) {
         int p[3];
         world_.coords(v, p[0], p[1], p[2]);
         const int l = local(p[0] - lo[0], p[1] - lo[1], p[2] - lo[2]);
         const uint32_t d = uint32_t(std::clamp(world_.damage[v], 0.f, 1.f) * 255.f + 0.5f);
         cells[size_t(l)] = uint32_t(world_.mat[v]) | (d << 8);
-        const double m = material(world_.mat[v]).density * h * h * h;
-        mass += m;
-        com = com + V3{(p[0] - lo[0] + 0.5) * h, (p[1] - lo[1] + 0.5) * h, (p[2] - lo[2] + 0.5) * h} * m;
+        order.push_back(l);
     }
+    if (!setup_rigid(c, dim, cells, order)) return false;
+    for (size_t v : c.voxels) {
+        world_.mat[v] = MAT_AIR;
+        world_.damage[v] = 0;
+        world_.chunk[v] = -1;
+    }
+    c.pos = V3{lo[0] * h, lo[1] * h, lo[2] * h} + c.com;
+    c.v = V3{};
+    c.w = V3{};
+    c.q = Q{};
+    c.restTime = 0;
+    c.age = 0;
+    voxelsChanged_ = true;
+    return true;
+}
+
+bool Simulation::setup_rigid(Chunk& c, const int dim[3], std::vector<uint32_t>& cells, const std::vector<int32_t>& order) {
+    const double h = kVoxelSize;
+    auto local = [&](int x, int y, int z) { return x + dim[0] * (y + dim[1] * z); };
+    auto at = [&](int32_t l, int p[3]) { p[0] = l % dim[0]; p[1] = (l / dim[0]) % dim[1]; p[2] = l / (dim[0] * dim[1]); };
+    double mass = 0;
+    V3 com;
+    for (int32_t l : order) {
+        int p[3];
+        at(l, p);
+        const double m = material(uint8_t(cells[size_t(l)] & 0xff)).density * h * h * h;
+        mass += m;
+        com = com + V3{(p[0] + 0.5) * h, (p[1] + 0.5) * h, (p[2] + 0.5) * h} * m;
+    }
+    if (mass <= 0) return false;
     com = com * (1.0 / mass);
     // Inertia tensor about the centre of mass (voxels as point masses plus their own cube inertia).
     double ixx = 0, iyy = 0, izz = 0, ixy = 0, ixz = 0, iyz = 0;
-    for (size_t v : c.voxels) {
+    for (int32_t l : order) {
         int p[3];
-        world_.coords(v, p[0], p[1], p[2]);
-        const double m = material(world_.mat[v]).density * h * h * h;
-        const V3 d = V3{(p[0] - lo[0] + 0.5) * h, (p[1] - lo[1] + 0.5) * h, (p[2] - lo[2] + 0.5) * h} - com;
+        at(l, p);
+        const double m = material(uint8_t(cells[size_t(l)] & 0xff)).density * h * h * h;
+        const V3 d = V3{(p[0] + 0.5) * h, (p[1] + 0.5) * h, (p[2] + 0.5) * h} - com;
         const double own = m * h * h / 6.0;
         ixx += m * (d.y * d.y + d.z * d.z) + own;
         iyy += m * (d.x * d.x + d.z * d.z) + own;
@@ -635,10 +914,10 @@ bool Simulation::make_rigid(Chunk& c) {
     auto filled = [&](int x, int y, int z) {
         return x >= 0 && y >= 0 && z >= 0 && x < dim[0] && y < dim[1] && z < dim[2] && (cells[size_t(local(x, y, z))] & 0xff);
     };
-    for (size_t v : c.voxels) {
+    for (int32_t l : order) {
         int p[3];
-        world_.coords(v, p[0], p[1], p[2]);
-        const int x = p[0] - lo[0], y = p[1] - lo[1], z = p[2] - lo[2];
+        at(l, p);
+        const int x = p[0], y = p[1], z = p[2];
         const bool surface = !filled(x + 1, y, z) || !filled(x - 1, y, z) || !filled(x, y + 1, z) || !filled(x, y - 1, z) ||
                              !filled(x, y, z + 1) || !filled(x, y, z - 1);
         if (!surface) continue;
@@ -657,26 +936,14 @@ bool Simulation::make_rigid(Chunk& c) {
         c.samples.push_back({int16_t(cx), int16_t(cy), int16_t(cz), cell});
         radius = std::max(radius, length(V3{cx * h, cy * h, cz * h} - com));
     }
-    for (size_t v : c.voxels) {
-        world_.mat[v] = MAT_AIR;
-        world_.damage[v] = 0;
-        world_.chunk[v] = -1;
-    }
     c.rigid = true;
     c.dim[0] = dim[0]; c.dim[1] = dim[1]; c.dim[2] = dim[2];
     c.cells = std::move(cells);
     c.com = com;
-    c.pos = V3{lo[0] * h, lo[1] * h, lo[2] * h} + com;
-    c.v = V3{};
-    c.w = V3{};
-    c.q = Q{};
     c.mass = mass;
     c.invIBody = inverse(inertia);
     c.radius = radius;
-    c.restTime = 0;
-    c.age = 0;
     c.cellsDirty = true;
-    voxelsChanged_ = true;
     return true;
 }
 
@@ -788,6 +1055,22 @@ bool Simulation::rigid_substep(Chunk& c, double dt) {
             }
         }
     }
+    // #27a: remember the hardest hit (all directions together) for crack_on_landing, at the
+    // centre of the contacts of its strongest direction.
+    if (tuning_.crackOnLanding && c.crackCooldown <= 0) {
+        double e = 0;
+        const Group* best = nullptr;
+        for (const Group& g : groups)
+            if (g.count) {
+                e += g.ct.energy;
+                if (!best || g.ct.energy > best->ct.energy) best = &g;
+            }
+        if (best && e > c.crackEnergy) {
+            c.crackEnergy = e;
+            c.crackNormal = best->ct.n;
+            c.crackPoint = transpose(R) * best->ct.r + c.com;
+        }
+    }
     // Push the piece out of the deepest overlap along each axis direction.
     c.pos = c.pos + V3{groups[0].depth - groups[1].depth, groups[2].depth - groups[3].depth, groups[4].depth - groups[5].depth};
     // Impact damage: a share of the energy lost in the collision, half to each side, spread over
@@ -819,14 +1102,21 @@ bool Simulation::rigid_substep(Chunk& c, double dt) {
 bool Simulation::advance_rigid(Chunk& c, double dt) {
     const double h = kVoxelSize;
     c.age += dt;
+    c.crackCooldown = std::max(0.0, c.crackCooldown - dt);
     const double speed = length(c.v) + length(c.w) * c.radius;
     const int n = std::clamp(int(std::ceil(std::max(speed * dt / (0.3 * h), dt / 0.008))), 1, 40);
     bool touching = false;
     for (int i = 0; i < n; ++i) touching = rigid_substep(c, dt / n);
+    if (c.crackEnergy > 0) {  // #27a: a hard hit this step may crack the piece (and split it)
+        const double e = c.crackEnergy;
+        c.crackEnergy = 0;
+        crack_on_landing(c, e);
+    }
     if (touching) c.w = c.w * std::exp(-(length(c.v) < 0.5 ? 8.0 : 1.5) * dt);  // rolling friction: lets tumbles die out
     const bool slow = length(c.v) < 0.25 && length(c.w) < 0.8;
     c.restTime = (touching && slow) ? c.restTime + dt : 0.0;
-    if (c.restTime >= 0.2 || c.age > 10.0) return true;  // the sim thread writes it into the grid (apply_debris_events)
+    c.touchTime = touching ? c.touchTime + dt : 0.0;
+    if (c.restTime >= 0.2 || c.age > 10.0 || c.touchTime >= tuning_.maxRollSeconds) return true;  // the sim thread writes it into the grid (apply_debris_events)
     return false;
 }
 
@@ -975,6 +1265,7 @@ void Simulation::land_rigid(Chunk& c) {
 
 void Simulation::update_chunks(double dt) {
     const float h = kVoxelSize;
+    std::vector<std::vector<size_t>> landedStraight;  // voxels of straight pieces that landed (stats)
     for (size_t ci = 0; ci < chunks_.size();) {
         Chunk& c = chunks_[ci];
         if (c.rigid) {
@@ -1025,12 +1316,70 @@ void Simulation::update_chunks(double dt) {
             // Comes to rest and joins the static structure, after the impact has done its damage.
             apply_impact(c);
             for (size_t v : c.voxels) if (world_.mat[v]) world_.chunk[v] = -1;
+            // #27a: a hard landing cracks it; its failed voxels go after this loop (fragments).
+            if (tuning_.crackOnLanding) {
+                double mass = 0;
+                for (size_t v : c.voxels) mass += material(world_.mat[v]).density * double(kVoxelSize) * kVoxelSize * kVoxelSize;
+                crack_on_landing(c, 0.5 * mass * double(c.vy) * c.vy);
+            }
             if (int(c.voxels.size()) < tuning_.smallDebrisVoxels) pendingLanded_ += int(c.voxels.size());
             else topologyDirty_ = true;
             voxelsChanged_ = true;
+            landedStraight.push_back(std::move(c.voxels));
             chunks_.erase(chunks_.begin() + long(ci));
         } else {
             ++ci;
+        }
+    }
+    for (Chunk& p : crackParts_) chunks_.push_back(std::move(p));  // split off without the debris thread
+    crackParts_.clear();
+    if (!crackWorldFails_.empty()) {
+        // A few of a crack's failed voxels fly off as fragments, the rest vanish (as in check_stress).
+        const size_t stride = std::max<size_t>(1, crackWorldFails_.size() / size_t(std::max(1, tuning_.fragmentsPerWave)));
+        for (size_t i = 0; i < crackWorldFails_.size(); ++i) {
+            const size_t v = crackWorldFails_[i];
+            if (!world_.mat[v]) continue;
+            if (!(i % stride == 0 && spawn_fragment(v))) fail_voxel(v);
+        }
+        crackWorldFails_.clear();
+    }
+    for (const auto& vox : landedStraight) largest_parts(vox);
+}
+
+// Landed-piece stats of a piece that fell straight: its face-connected parts after cracking.
+void Simulation::largest_parts(const std::vector<size_t>& voxels) {
+    std::vector<size_t> list;
+    for (size_t v : voxels)
+        if (world_.mat[v]) list.push_back(v);
+    std::sort(list.begin(), list.end());
+    std::vector<uint8_t> seen(list.size(), 0);
+    auto find = [&](size_t v) {
+        auto it = std::lower_bound(list.begin(), list.end(), v);
+        return (it != list.end() && *it == v) ? long(it - list.begin()) : -1L;
+    };
+    for (size_t s = 0; s < list.size(); ++s) {
+        if (seen[s]) continue;
+        seen[s] = 1;
+        std::vector<size_t> stack{s};
+        int size = 0;
+        while (!stack.empty()) {
+            const size_t i = stack.back();
+            stack.pop_back();
+            ++size;
+            int x, y, z;
+            world_.coords(list[i], x, y, z);
+            const int nb[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+            for (auto& d : nb) {
+                if (!world_.inside(x + d[0], y + d[1], z + d[2])) continue;
+                const long j = find(world_.index(x + d[0], y + d[1], z + d[2]));
+                if (j < 0 || seen[size_t(j)]) continue;
+                seen[size_t(j)] = 1;
+                stack.push_back(size_t(j));
+            }
+        }
+        if (size >= 2) {
+            ++stats_.landedPieces;
+            stats_.largestLanded = std::max(stats_.largestLanded, size);
         }
     }
 }
