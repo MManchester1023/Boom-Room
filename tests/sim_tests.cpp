@@ -85,6 +85,7 @@ void test_column_base_stress() {
 // material `pier`. Returns tip deflection / Euler-Bernoulli (L = 3.6 m from the pier face).
 double cantilever_ratio(uint8_t pier, const char* label) {
     Simulation sim(48, 30, 16);
+    sim.tuning().overhangReach = 0;  // tests the stress solve; the #24 overhang rule would cut the overhang first (test 22)
     World& w = sim.world();
     w.fill(0, 0, 0, 3, 22, 15, pier);
     w.fill(0, 20, 6, 39, 22, 8, MAT_STEEL);
@@ -156,6 +157,7 @@ void test_falling_block() {
 // or falling chunks).
 bool support_removal(int span, bool expectCollapse) {
     Simulation sim(span + 10, 30, 12);
+    sim.tuning().overhangReach = 0;  // tests the stress solve; the #24 overhang rule would cut the overhang first (test 22)
     World& w = sim.world();
     w.fill(2, 0, 2, 3, 19, 3, MAT_CONCRETE);
     w.fill(2 + span, 0, 2, 3 + span, 19, 3, MAT_CONCRETE);
@@ -453,6 +455,7 @@ void test_room_collapse_outcome() {
     struct Out { int failed, rest, falling; size_t solid, floor; long long iterations; int lift; };
     auto run = [](bool rotating) {
         Simulation sim(128, 48, 128);
+        sim.tuning().overhangReach = 0;  // tests the stress solve; the #24 overhang rule would cut the overhang first (test 22)
         sim.tuning().tickBudgetMs = 1e9;  // every tick solves fully: no dependence on wall-clock speed
         sim.tuning().rotatingDebris = rotating;
         build_m1_room(sim.world());
@@ -519,6 +522,7 @@ void test_local_matches_full() {
         Run r;
         r.sim = std::make_unique<Simulation>(128, 48, 128);
         Simulation& sim = *r.sim;
+        sim.tuning().overhangReach = 0;  // tests the stress solve; the #24 overhang rule would cut the overhang first (test 22)
         sim.tuning().tickBudgetMs = 1e9;
         sim.tuning().impactAbsorbed = 0.f;
         sim.tuning().rotatingDebris = false;
@@ -633,6 +637,7 @@ void test_fragments() {
     auto run = [](bool frag) {
         const int span = 50;
         Simulation sim(span + 10, 30, 12);
+        sim.tuning().overhangReach = 0;  // tests the stress solve; the #24 overhang rule would cut the overhang first (test 22)
         sim.tuning().tickBudgetMs = 1e9;
         sim.tuning().rotatingDebris = true;
         sim.tuning().fragments = frag;
@@ -754,6 +759,7 @@ void test_cut_piece_breaks() {
     struct Run { int checked, unconverged, checkFailed, pieces, largest, iters; double ms; };
     auto run = [](bool on) {
         Simulation sim(24, 30, 10);
+        sim.tuning().overhangReach = 0;  // tests the stress solve; the #24 overhang rule would cut the overhang first (test 22)
         World& w = sim.world();
         sim.tuning().tickBudgetMs = 0;  // mesh built, never solved or checked
         sim.tuning().checkCutPieces = on;
@@ -880,6 +886,66 @@ void test_big_pieces_tumble() {
     CHECK(on.after >= on.before && on.after <= on.before + on.before / 10);
 }
 
+// STATUS #24: an overhang that reaches out sideways past overhangReach from what holds it up is cut
+// loose at once; a span held at both ends is left to the stress solve, and the intact room loses
+// nothing.
+void test_overhangs_fall_first() {
+    struct R { int released = 0; bool tipGone = false; bool rootThere = false; };
+    auto run = [](bool span, int reach) {
+        Simulation sim(48, 24, 24);
+        World& w = sim.world();
+        sim.tuning().overhangReach = reach;
+        sim.tuning().crackOnLanding = false;
+        w.fill(0, 0, 0, 47, 0, 23, MAT_CONCRETE);
+        w.fill(5, 1, 10, 7, 10, 14, MAT_CONCRETE);                  // pillar
+        if (span) w.fill(30, 1, 10, 32, 10, 14, MAT_CONCRETE);      // second pillar: a span
+        w.fill(5, 11, 10, span ? 32 : 24, 12, 14, MAT_CONCRETE);    // slab, 17 voxels out past the pillar
+        sim.structure_changed();
+        for (int i = 0; i < 90; ++i) sim.step(1.0 / 30.0);
+        R r;
+        r.released = sim.stats().overhangReleased;
+        r.tipGone = !w.solid(22, 11, 12);
+        r.rootThere = w.solid(12, 11, 12);
+        return r;
+    };
+    const R off = run(false, 0), on = run(false, 10), sp = run(true, 10);
+    std::printf("cantilever, rule off: released %d, tip gone %d, root there %d\n", off.released, int(off.tipGone), int(off.rootThere));
+    std::printf("cantilever, reach 10: released %d, tip gone %d, root there %d\n", on.released, int(on.tipGone), int(on.rootThere));
+    std::printf("span, reach 10:       released %d, middle gone %d\n", sp.released, int(sp.tipGone));
+    CHECK(off.released == 0);
+    CHECK(on.released >= 60 && on.released <= 80);  // x 18..24, 2 layers, 5 deep = 70
+    CHECK(on.tipGone);
+    CHECK(on.rootThere);
+    CHECK(sp.released == 0);
+    Simulation room(128, 48, 128);
+    build_m1_room(room.world());
+    room.structure_changed();
+    room.step(0.0);
+    room.step(0.0);
+    std::printf("intact room: released %d\n", room.stats().overhangReleased);
+    CHECK(room.stats().overhangReleased == 0);
+    // The room collapse of test 14 with the rule on: the roof over the cut walls goes first, and
+    // everything still comes to rest without being lifted onto the roof.
+    room.world().fill(20, 2, 22, 21, 31, 101, MAT_AIR);
+    room.world().fill(102, 2, 22, 103, 31, 101, MAT_AIR);
+    room.world().fill(22, 2, 20, 101, 31, 21, MAT_AIR);
+    room.tuning().tickBudgetMs = 1e9;
+    room.structure_changed();
+    int rest = -1, calm = 0, first = -1;
+    bool seen = false;
+    for (int i = 0; i < 600; ++i) {
+        room.step(1.0 / 30.0);
+        if (first < 0 && room.stats().overhangReleased > 0) first = i;
+        if (room.stats().fallingChunks > 0) { seen = true; calm = 0; }
+        else if (seen && ++calm == 30 && rest < 0) rest = i - 29;
+    }
+    std::printf("room collapse: released %d voxels (first at step %d), failed %d, rest step %d, falling %d, max lift %d\n",
+                room.stats().overhangReleased, first, room.stats().failedVoxels, rest, room.stats().fallingChunks, room.stats().maxLandLift);
+    CHECK(room.stats().overhangReleased > 1000);
+    CHECK(first >= 0 && first <= 2);
+    CHECK(rest >= 0 && room.stats().fallingChunks == 0);
+    CHECK(room.stats().maxLandLift <= 4);
+}
 // Probe (not a test): the room collapse of test 14, run longer, with cracking off and on, twice
 // each. Run as `sim_tests probe-crack`.
 void probe_crack() {
@@ -890,6 +956,7 @@ void probe_crack() {
             sim.tuning().tickBudgetMs = 1e9;
             sim.tuning().crackOnLanding = crack;
             if (const char* e = std::getenv("SUBSAMPLE")) sim.tuning().subsampleContacts = std::atoi(e) != 0;
+            if (const char* e = std::getenv("OVERHANG")) sim.tuning().overhangReach = std::atoi(e);
             build_m1_room(sim.world());
             sim.structure_changed();
             sim.step(0.0);
@@ -900,8 +967,12 @@ void probe_crack() {
             sim.structure_changed();
             int rest = -1, calm = 0;
             bool seenFalling = false;
+            int firstOverhang = -1;
+            const int releasedAtStart = sim.stats().overhangReleased;
+            if (releasedAtStart) std::printf("    released before the walls were cut: %d\n", releasedAtStart);
             for (int i = 0; i < 1500; ++i) {
                 sim.step(1.0 / 30.0);
+                if (firstOverhang < 0 && sim.stats().overhangReleased > releasedAtStart) firstOverhang = i;
                 if (sim.stats().fallingChunks > 0) {
                     seenFalling = true;
                     calm = 0;
@@ -915,8 +986,8 @@ void probe_crack() {
                         int(crack), rep + 1, s.piecesCracked, s.crackFailedVoxels, s.landedPieces, s.largestLanded,
                         s.failedVoxels, s.fragmentsSpawned, rest, s.fallingChunks, solid_count(sim.world()), s.debrisMsTotal,
                         ms_since(t0), s.straightByCount, s.straightByCells, s.straightBySamples, s.largestStraight, s.largestRigid);
-            std::printf("    subsampled pieces %d, debris ticks %lld, debris ms per tick %.3f\n", s.subsampledPieces, s.debrisTicks,
-                        s.debrisTicks ? s.debrisMsTotal / double(s.debrisTicks) : 0.0);
+            std::printf("    subsampled pieces %d, overhang released %d voxels in %d rebuilds (%.1f ms, %d rebuilds), first release step %d\n",
+                        s.subsampledPieces, s.overhangReleased, s.overhangReleases, s.overhangMs, s.rebuilds, firstOverhang);
         }
 }
 
@@ -954,6 +1025,7 @@ int main(int argc, char** argv) {
         {"19 hard landings crack pieces", test_crack_on_landing},
         {"20 cut-off piece breaks at weak links", test_cut_piece_breaks},
         {"21 big pieces tumble as rigid bodies", test_big_pieces_tumble},
+        {"22 overhangs fall first", test_overhangs_fall_first},
     };
     int failed = 0;
     for (const Test& t : tests) {

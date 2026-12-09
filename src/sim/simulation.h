@@ -75,6 +75,13 @@ public:
         // Weak-link pre-check (loadpath.h): before each solve, voxels at the edge of a part whose
         // weight the faces around it cannot carry fail at once. Off until measured (guess).
         bool weakLinkCheck = false;
+        // Overhangs first (STATUS #24): before each solve, a part of the structure that hangs out
+        // sideways more than overhangReach voxels from anything holding it up from below, with no
+        // support on the far side, is cut loose and falls at once, so unsupported corners and
+        // eaves go before the rest. Held = a column of solid down to the ground, or landed rubble;
+        // a row with support at both ends is a span and is left to the stress solve, as is
+        // anything resting on or hanging from a held voxel. 10 = 1 m, a guess. 0 = off.
+        int overhangReach = 10;
         bool localSolve = false;  // off: a window freezes the far field, which hides cascades (changelog)
         // Skip the rebuild and re-solve when the grounded voxels and their damage are exactly
         // what the current mesh was built from (exact, not an approximation).
@@ -185,6 +192,9 @@ public:
         int rebuilds = 0;               // mesh rebuilds since reset
         double startResidual = 0;       // relative residual at the start of the current solve (warm start)
         int weakLinkFails = 0;          // voxels failed by the weak-link pre-check
+        int overhangReleased = 0;       // voxels cut loose by the overhang rule (#24)
+        int overhangReleases = 0;       // rebuilds where it cut something loose
+        double overhangMs = 0;          // time spent in it
         double weakLinkMs = 0;          // time spent in it
         double lastFlowRatio = 1;       // carried / total weight at the last check
         int fragmentsSpawned = 0;
@@ -352,6 +362,8 @@ private:
     int debrisCracked_ = 0, debrisCrackFailed_ = 0;  // #27a counts from the debris thread
     std::vector<Chunk> crackParts_;          // parts split off while chunks_ is iterated; appended after
     std::vector<size_t> crackWorldFails_;    // voxels of a landed straight piece cracked, failed after the loop
+    std::vector<uint8_t> rubble_;            // 1 = static voxel that came from a landed piece (#24: counts as held)
+    void release_overhangs(std::vector<uint8_t>& grounded);
     double debrisMs_ = 0;
     long long debrisTicks_ = 0;
     int iteration_cap() const {

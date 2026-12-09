@@ -757,6 +757,7 @@ void Simulation::apply_edits() {
         if (e.kind == Edit::Reset) {
             build_m1_room(world_);
             chunks_.clear();
+            rubble_.assign(world_.count(), 0);
             dirtyAll_ = true;
             pendingLanded_ = 0;
             stats_ = Stats{};
@@ -1283,6 +1284,7 @@ void Simulation::land_rigid(Chunk& c) {
         world_.mat[v] = uint8_t(k.packed & 0xff);
         world_.damage[v] = float((k.packed >> 8) & 0xff) / 255.f;
         world_.chunk[v] = -1;
+        if (rubble_.size() == world_.count()) rubble_[v] = 1;
         c.voxels.push_back(v);
     }
     voxelsChanged_ = true;
@@ -1340,7 +1342,11 @@ void Simulation::update_chunks(double dt) {
         if (landed) {
             // Comes to rest and joins the static structure, after the impact has done its damage.
             apply_impact(c);
-            for (size_t v : c.voxels) if (world_.mat[v]) world_.chunk[v] = -1;
+            for (size_t v : c.voxels)
+                if (world_.mat[v]) {
+                    world_.chunk[v] = -1;
+                    if (rubble_.size() == world_.count()) rubble_[v] = 1;
+                }
             // #27a: a hard landing cracks it; its failed voxels go after this loop (fragments).
             if (tuning_.crackOnLanding) {
                 double mass = 0;
@@ -1447,6 +1453,7 @@ void Simulation::rebuild_topology() {
         q.pop_front();
         visit(grounded, v, [&](size_t u) { q.push_back(u); });
     }
+    if (tuning_.overhangReach > 0) release_overhangs(grounded);  // #24: cut-loose overhangs fall below
     // Every other static solid piece starts falling as one block.
     std::vector<uint8_t> seen = grounded;
     size_t solid = 0;
@@ -1610,6 +1617,97 @@ void Simulation::rebuild_topology() {
     stats_.restartMsTotal += ms_since(trs);
     stats_.buildMsTotal += ms_since(tb);
     ++stats_.rebuilds;
+}
+
+// STATUS #24: unsupported overhangs fall first. Marks which grounded voxels are held:
+//  1. a column of grounded solid straight down to the bottom layer (or landed rubble) holds;
+//  2. along each row in x and in z, a voxel within overhangReach of a held voxel in the same solid
+//     run, or with held voxels on both sides of it (a span, left to the stress solve), is held;
+//  3. a voxel resting on a held voxel, or hanging from one, is held.
+// Then grounded is redone from the bottom layer through held voxels only; what drops out falls.
+void Simulation::release_overhangs(std::vector<uint8_t>& grounded) {
+    const auto t0 = Clock::now();
+    const int NX = world_.nx, NY = world_.ny, NZ = world_.nz;
+    const size_t n = world_.count();
+    if (rubble_.size() != n) rubble_.assign(n, 0);
+    auto at = [&](int x, int y, int z) { return world_.index(x, y, z); };
+    std::vector<uint8_t> col(n, 0), held(n, 0);
+    for (int y = 0; y < NY; ++y)
+        for (int z = 0; z < NZ; ++z)
+            for (int x = 0; x < NX; ++x) {
+                const size_t v = at(x, y, z);
+                if (grounded[v]) col[v] = (y == 0 || rubble_[v] || col[at(x, y - 1, z)]) ? 1 : 0;
+            }
+    const int R = tuning_.overhangReach, INF = 1 << 29;
+    std::vector<int> fwd(size_t(std::max(NX, NZ)));
+    for (int axis = 0; axis < 2; ++axis) {  // rows along x, then along z
+        const int len = axis == 0 ? NX : NZ, other = axis == 0 ? NZ : NX;
+        for (int y = 0; y < NY; ++y)
+            for (int o = 0; o < other; ++o) {
+                auto cell = [&](int k) { return axis == 0 ? at(k, y, o) : at(o, y, k); };
+                int d = INF;
+                for (int k = 0; k < len; ++k) {
+                    const size_t v = cell(k);
+                    d = !grounded[v] ? INF : col[v] ? 0 : (d >= INF ? INF : d + 1);
+                    fwd[size_t(k)] = d;
+                }
+                d = INF;
+                for (int k = len - 1; k >= 0; --k) {
+                    const size_t v = cell(k);
+                    d = !grounded[v] ? INF : col[v] ? 0 : (d >= INF ? INF : d + 1);
+                    if (!grounded[v]) continue;
+                    const int f = fwd[size_t(k)];
+                    if ((f < INF && d < INF) || std::min(f, d) <= R) held[v] = 1;
+                }
+            }
+    }
+    for (int y = 1; y < NY; ++y)  // resting on a held voxel
+        for (int z = 0; z < NZ; ++z)
+            for (int x = 0; x < NX; ++x) {
+                const size_t v = at(x, y, z);
+                if (grounded[v] && !held[v] && held[at(x, y - 1, z)]) held[v] = 1;
+            }
+    for (int y = NY - 2; y >= 0; --y)  // hanging from one
+        for (int z = 0; z < NZ; ++z)
+            for (int x = 0; x < NX; ++x) {
+                const size_t v = at(x, y, z);
+                if (grounded[v] && !held[v] && held[at(x, y + 1, z)]) held[v] = 1;
+            }
+    size_t dropped = 0;
+    for (size_t v = 0; v < n; ++v) dropped += (grounded[v] && !held[v]) ? 1 : 0;
+    if (dropped > 0) {
+        // Grounded again, from the bottom layer through held voxels only.
+        std::vector<uint8_t> g(n, 0);
+        std::deque<size_t> q;
+        for (int z = 0; z < NZ; ++z)
+            for (int x = 0; x < NX; ++x) {
+                const size_t v = at(x, 0, z);
+                if (grounded[v] && held[v]) { g[v] = 1; q.push_back(v); }
+            }
+        while (!q.empty()) {
+            const size_t v = q.front();
+            q.pop_front();
+            int x, y, z;
+            world_.coords(v, x, y, z);
+            const int nb[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+            for (auto& dd : nb) {
+                const int a = x + dd[0], b = y + dd[1], c = z + dd[2];
+                if (!world_.inside(a, b, c)) continue;
+                const size_t u = at(a, b, c);
+                if (g[u] || !grounded[u] || !held[u]) continue;
+                g[u] = 1;
+                q.push_back(u);
+            }
+        }
+        size_t lost = 0;
+        for (size_t v = 0; v < n; ++v) lost += (grounded[v] && !g[v]) ? 1 : 0;
+        if (lost > 0) {
+            stats_.overhangReleased += int(lost);
+            ++stats_.overhangReleases;
+            grounded.swap(g);
+        }
+    }
+    stats_.overhangMs += ms_since(t0);
 }
 
 void Simulation::begin_solve() {
