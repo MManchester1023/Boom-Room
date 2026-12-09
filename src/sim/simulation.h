@@ -74,6 +74,16 @@ public:
         // Skip the rebuild and re-solve when the grounded voxels and their damage are exactly
         // what the current mesh was built from (exact, not an approximation).
         bool skipUnchanged = true;
+        // Edit gate (STATUS #12): skip the rebuild and re-solve when the voxels that changed carried
+        // almost no load (last stress check below gateUtil) and nothing near them is near
+        // failing (below gateNearUtil within gateRadius voxels). The mesh then still holds the old
+        // voxels until the next real rebuild, forced after gateMaxSkips skips in a row. All values
+        // are guesses; the stress field moved by up to 0.09 per skipped edit in the measurements.
+        bool gateEdits = true;
+        float gateUtil = 0.05f;
+        float gateNearUtil = 0.5f;
+        int gateRadius = 6;
+        int gateMaxSkips = 4;
         int windowRadius = 8;
         float windowMaxFraction = 0.6f;
         float driftLimit = 0.05f;
@@ -106,6 +116,7 @@ public:
         int weakLinkFails = 0;          // voxels failed by the weak-link pre-check
         double weakLinkMs = 0;          // time spent in it
         double lastFlowRatio = 1;       // carried / total weight at the last check
+        int gateSkips = 0;              // rebuilds skipped by the edit gate
         int skippedRebuilds = 0;        // rebuilds skipped because nothing in the mesh had changed
         int windowedRebuilds = 0;       // rebuilds that solved only a window around the change, since reset
         size_t windowElements = 0;      // elements of the last windowed rebuild
@@ -224,6 +235,7 @@ private:
     bool dirtyAll_ = true;       // the world was edited from outside: no window possible
     size_t changedSinceFull_ = 0;
     int windowedRuns_ = 0;
+    int gateSkipsInRow_ = 0;
     int pendingLanded_ = 0;      // voxels of small pieces landed but not yet in the mesh
     bool solving_ = false;
     bool setStable_ = false;        // the overloaded set stopped changing (early check)

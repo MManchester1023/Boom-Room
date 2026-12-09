@@ -748,7 +748,7 @@ void Simulation::rebuild_topology() {
     std::vector<uint8_t> window;
     bool useWindow = false;
     size_t changed = 0;
-    if ((tuning_.localSolve || tuning_.skipUnchanged) && !dirtyAll_ && !fem_.empty() && prevGrounded_.size() == n &&
+    if ((tuning_.localSolve || tuning_.skipUnchanged || tuning_.gateEdits) && !dirtyAll_ && !fem_.empty() && prevGrounded_.size() == n &&
         prevDamage_.size() == n) {
         size_t groundedCount = 0;
         int lo[3] = {1 << 30, 1 << 30, 1 << 30}, hi[3] = {-1, -1, -1};
@@ -770,6 +770,28 @@ void Simulation::rebuild_topology() {
             stats_.buildMsTotal += ms_since(tb);
             return;
         }
+        if (tuning_.gateEdits && changed > 0 && gateSkipsInRow_ < tuning_.gateMaxSkips && util_.size() == n) {
+            // Did the changed voxels carry any load, and is anything near them close to failing?
+            float maxChanged = 0, maxNear = 0;
+            int blo[3], bhi[3];
+            const int dims[3] = {world_.nx, world_.ny, world_.nz};
+            for (int a = 0; a < 3; ++a) { blo[a] = std::max(0, lo[a] - tuning_.gateRadius); bhi[a] = std::min(dims[a] - 1, hi[a] + tuning_.gateRadius); }
+            for (int z = blo[2]; z <= bhi[2]; ++z)
+                for (int y = blo[1]; y <= bhi[1]; ++y)
+                    for (int x = blo[0]; x <= bhi[0]; ++x) {
+                        const size_t v = world_.index(x, y, z);
+                        // A voxel that joined the structure (a landed piece) adds load: never gated.
+                        if (mark[v]) maxChanged = std::max(maxChanged, (grounded[v] && !prevGrounded_[v]) ? 1.f : util_[v]);
+                        else if (grounded[v]) maxNear = std::max(maxNear, util_[v]);
+                    }
+            if (maxChanged < tuning_.gateUtil && maxNear < tuning_.gateNearUtil) {
+                ++stats_.gateSkips;
+                ++gateSkipsInRow_;
+                stats_.buildMsTotal += ms_since(tb);
+                return;  // prevGrounded_ and prevDamage_ stay as the mesh was built, so changes keep adding up
+            }
+        }
+        gateSkipsInRow_ = 0;
         const double cap = tuning_.windowMaxFraction * double(groundedCount);
         if (tuning_.localSolve && changed > 0 && double(changed) <= cap && windowedRuns_ < tuning_.maxWindowedRuns &&
             double(changedSinceFull_ + changed) <= tuning_.driftLimit * double(groundedCount)) {

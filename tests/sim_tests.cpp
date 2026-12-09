@@ -517,6 +517,7 @@ void test_local_matches_full() {
         sim.tuning().impactAbsorbed = 0.f;
         sim.tuning().rotatingDebris = false;
         sim.tuning().localSolve = local;
+        sim.tuning().gateEdits = false;  // the gate would skip this edit altogether (test 16)
         build_m1_room(sim.world());
         sim.structure_changed();
         sim.step(0.0);
@@ -566,6 +567,57 @@ void test_local_matches_full() {
     CHECK(bad == 0);
 }
 
+// Edit gate (Tuning::gateEdits): an edit that removes only voxels carrying almost no load, with nothing
+// near failing, skips the rebuild and re-solve; an edit at the most loaded voxel never does. The
+// gated run must end in the same state as the ungated one.
+void test_edit_gate() {
+    struct Run {
+        int gateSkips = 0, rebuilds = 0, failed = 0;
+        size_t solid = 0;
+    };
+    auto run = [](bool gate, bool atMostLoaded) {
+        Simulation sim(128, 48, 128);
+        sim.tuning().tickBudgetMs = 1e9;
+        sim.tuning().impactAbsorbed = 0.f;
+        sim.tuning().rotatingDebris = false;
+        sim.tuning().gateEdits = gate;
+        build_m1_room(sim.world());
+        sim.structure_changed();
+        sim.step(0.0);
+        sim.step(0.0);
+        const float h = kVoxelSize;
+        float cx = 41.5f * h, cy = 16.5f * h, cz = 20.5f * h;  // quiet spot in the -z wall
+        if (atMostLoaded) {
+            Simulation::Snapshot snap;
+            sim.fetch(snap);
+            size_t best = 0;
+            for (size_t i = 0; i < snap.util.size(); ++i)
+                if (snap.util[i] > snap.util[best]) best = i;
+            int x, y, z;
+            sim.world().coords(best, x, y, z);
+            cx = (x + 0.5f) * h; cy = (y + 0.5f) * h; cz = (z + 0.5f) * h;
+        }
+        const int rebuilds0 = sim.stats().rebuilds;
+        sim.damage_sphere(cx, cy, cz, 1.8f * h, 1000.f);
+        for (int i = 0; i < 40; ++i) sim.step(1.0 / 30.0);
+        Run r;
+        r.gateSkips = sim.stats().gateSkips;
+        r.rebuilds = sim.stats().rebuilds - rebuilds0;
+        r.failed = sim.stats().failedVoxels;
+        r.solid = sim.stats().solidVoxels;
+        return r;
+    };
+    const Run quietOff = run(false, false), quietOn = run(true, false), loadedOn = run(true, true);
+    std::printf("    quiet spot: gate off rebuilds %d, gate on rebuilds %d skips %d; most loaded voxel: skips %d\n",
+                quietOff.rebuilds, quietOn.rebuilds, quietOn.gateSkips, loadedOn.gateSkips);
+    CHECK(quietOff.gateSkips == 0);
+    CHECK(quietOn.gateSkips >= 1);
+    CHECK(quietOn.rebuilds < quietOff.rebuilds);
+    CHECK(quietOn.failed == quietOff.failed);
+    CHECK(quietOn.solid == quietOff.solid);
+    CHECK(loadedOn.gateSkips == 0);
+}
+
 struct Test {
     const char* name;
     std::function<void()> fn;
@@ -590,6 +642,7 @@ int main() {
         {"13 straight drop stays straight", test_rigid_straight_drop},
         {"14 room collapse outcome", test_room_collapse_outcome},
         {"15 local solve matches full solve", test_local_matches_full},
+        {"16 edit gate skips only harmless edits", test_edit_gate},
     };
     int failed = 0;
     for (const Test& t : tests) {
