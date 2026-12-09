@@ -406,7 +406,12 @@ The test map is a compact, modular set of zones. Each zone isolates one system s
 
 ### 16.2 Palette
 - **Environment:** Neutral grays for concrete and steel, warm browns for wood, cool blue-green with partial transparency for glass.
-- **Reserved colors:** Oranges and whites are reserved for fire and heat. Blues are reserved for water. Overlay colors never reuse these in the base scene.
+- **Reserved colors:** Oranges and whites are reserved for fire and heat. Saturated blues (hue about 200-260°) are reserved for water. Overlay colors never reuse these in the base scene.
+- **Glass (decided 2026-12-08, STATUS #4):** a pale green-teal (linear RGB 0.55, 0.75, 0.70: hue about 165°, saturation about 0.27), always see-through. It stays below the water reservation by hue and saturation, so it keeps its current colour.
+- **Dirt, rock, fuel (decided 2026-12-08, STATUS #5; linear RGB, starting values to tune by eye):**
+  - **Dirt:** dark warm brown, 0.34, 0.26, 0.18, darker and less saturated than wood, with strong per-voxel and fine grain noise.
+  - **Rock:** warm stone gray, 0.42, 0.38, 0.33, between concrete and steel in brightness but warmer than both, with coarse noise.
+  - **Fuel:** dull olive-yellow, 0.30, 0.30, 0.09, kept out of the fire (orange, white) and water (blue) ranges; shown inside steel containers.
 - **Lab overlay:** Flat, unlit, and color-coded so readouts stay legible on any background.
 
 ### 16.3 Modes
