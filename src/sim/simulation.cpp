@@ -53,6 +53,7 @@ bool Simulation::fetch(Snapshot& out) {
     if (pub_.version == out.version) return false;
     out.version = pub_.version;
     out.stats = pub_.stats;
+    out.debris = pub_.debris;
     out.nx = pub_.nx;
     out.ny = pub_.ny;
     out.nz = pub_.nz;
@@ -243,24 +244,377 @@ void Simulation::apply_impact(const Chunk& c) {
     }
     if (contacts.empty()) return;
     const double share = absorbed * 0.5 / double(contacts.size());
-    auto hit = [&](size_t v) {
-        if (!world_.mat[v]) return;
-        const float add = float(share / material(world_.mat[v]).impactEnergy);
-        world_.damage[v] = std::min(1.f, world_.damage[v] + add);
-        voxelsChanged_ = true;
-        if (world_.damage[v] >= 0.999f) fail_voxel(v);
-        else stiffnessDirty_ = true;
-    };
     for (auto& [p, b] : contacts) {
-        hit(p);
-        if (b != SIZE_MAX) hit(b);
+        hit_voxel(p, share);
+        if (b != SIZE_MAX) hit_voxel(b, share);
     }
+}
+
+// Adds damage to a voxel of the world from an energy share (J).
+void Simulation::hit_voxel(size_t v, double energyShare) {
+    if (!world_.mat[v]) return;
+    const float add = float(energyShare / material(world_.mat[v]).impactEnergy);
+    world_.damage[v] = std::min(1.f, world_.damage[v] + add);
+    voxelsChanged_ = true;
+    if (world_.damage[v] >= 0.999f) fail_voxel(v);
+    else stiffnessDirty_ = true;
+}
+
+// ---- Rotating debris (STATUS #11) -------------------------------------------------------------
+
+bool Simulation::rigid_solid(int x, int y, int z) const {
+    if (x < 0 || z < 0 || y < 0 || x >= world_.nx || z >= world_.nz) return true;  // ground and side walls
+    if (y >= world_.ny) return false;
+    return world_.mat[world_.index(x, y, z)] != MAT_AIR;
+}
+
+// Turns a freshly cut-off piece into a rigid body, taking its voxels out of the world grid.
+// Returns false (piece stays in the grid and falls straight) when it is too big or too many fly.
+bool Simulation::make_rigid(Chunk& c) {
+    if (!tuning_.rotatingDebris || c.voxels.empty()) return false;
+    int rigidCount = 0;
+    for (const Chunk& o : chunks_) rigidCount += o.rigid ? 1 : 0;
+    if (rigidCount >= tuning_.maxRigidChunks) return false;
+    int lo[3] = {1 << 30, 1 << 30, 1 << 30}, hi[3] = {-1, -1, -1};
+    for (size_t v : c.voxels) {
+        int p[3];
+        world_.coords(v, p[0], p[1], p[2]);
+        for (int a = 0; a < 3; ++a) { lo[a] = std::min(lo[a], p[a]); hi[a] = std::max(hi[a], p[a]); }
+    }
+    int dim[3];
+    long long cellCount = 1;
+    for (int a = 0; a < 3; ++a) { dim[a] = hi[a] - lo[a] + 1; cellCount *= dim[a]; }
+    if (cellCount > tuning_.maxRigidCells) return false;
+    const double h = kVoxelSize;
+    auto local = [&](int x, int y, int z) { return x + dim[0] * (y + dim[1] * z); };
+    std::vector<uint32_t> cells(size_t(cellCount), 0u);
+    double mass = 0;
+    V3 com;
+    for (size_t v : c.voxels) {
+        int p[3];
+        world_.coords(v, p[0], p[1], p[2]);
+        const int l = local(p[0] - lo[0], p[1] - lo[1], p[2] - lo[2]);
+        const uint32_t d = uint32_t(std::clamp(world_.damage[v], 0.f, 1.f) * 255.f + 0.5f);
+        cells[size_t(l)] = uint32_t(world_.mat[v]) | (d << 8);
+        const double m = material(world_.mat[v]).density * h * h * h;
+        mass += m;
+        com = com + V3{(p[0] - lo[0] + 0.5) * h, (p[1] - lo[1] + 0.5) * h, (p[2] - lo[2] + 0.5) * h} * m;
+    }
+    com = com * (1.0 / mass);
+    // Inertia tensor about the centre of mass (voxels as point masses plus their own cube inertia).
+    double ixx = 0, iyy = 0, izz = 0, ixy = 0, ixz = 0, iyz = 0;
+    for (size_t v : c.voxels) {
+        int p[3];
+        world_.coords(v, p[0], p[1], p[2]);
+        const double m = material(world_.mat[v]).density * h * h * h;
+        const V3 d = V3{(p[0] - lo[0] + 0.5) * h, (p[1] - lo[1] + 0.5) * h, (p[2] - lo[2] + 0.5) * h} - com;
+        const double own = m * h * h / 6.0;
+        ixx += m * (d.y * d.y + d.z * d.z) + own;
+        iyy += m * (d.x * d.x + d.z * d.z) + own;
+        izz += m * (d.x * d.x + d.y * d.y) + own;
+        ixy -= m * d.x * d.y;
+        ixz -= m * d.x * d.z;
+        iyz -= m * d.y * d.z;
+    }
+    M3 inertia;
+    inertia.m[0] = ixx; inertia.m[1] = ixy; inertia.m[2] = ixz;
+    inertia.m[3] = ixy; inertia.m[4] = iyy; inertia.m[5] = iyz;
+    inertia.m[6] = ixz; inertia.m[7] = iyz; inertia.m[8] = izz;
+    // Contact points: the corners of every voxel that has an empty face.
+    std::vector<std::pair<long long, int32_t>> keyed;
+    auto filled = [&](int x, int y, int z) {
+        return x >= 0 && y >= 0 && z >= 0 && x < dim[0] && y < dim[1] && z < dim[2] && (cells[size_t(local(x, y, z))] & 0xff);
+    };
+    for (size_t v : c.voxels) {
+        int p[3];
+        world_.coords(v, p[0], p[1], p[2]);
+        const int x = p[0] - lo[0], y = p[1] - lo[1], z = p[2] - lo[2];
+        const bool surface = !filled(x + 1, y, z) || !filled(x - 1, y, z) || !filled(x, y + 1, z) || !filled(x, y - 1, z) ||
+                             !filled(x, y, z + 1) || !filled(x, y, z - 1);
+        if (!surface) continue;
+        for (int k = 0; k < 8; ++k) {
+            const long long cx = x + (k & 1), cy = y + ((k >> 1) & 1), cz = z + ((k >> 2) & 1);
+            keyed.emplace_back((cx << 40) | (cy << 20) | cz, int32_t(local(x, y, z)));
+        }
+    }
+    std::sort(keyed.begin(), keyed.end());
+    keyed.erase(std::unique(keyed.begin(), keyed.end(), [](auto& a, auto& b) { return a.first == b.first; }), keyed.end());
+    if (int(keyed.size()) > tuning_.maxRigidSamples) return false;
+    c.samples.clear();
+    double radius = 0;
+    for (auto& [key, cell] : keyed) {
+        const int cx = int(key >> 40), cy = int((key >> 20) & 0xfffff), cz = int(key & 0xfffff);
+        c.samples.push_back({int16_t(cx), int16_t(cy), int16_t(cz), cell});
+        radius = std::max(radius, length(V3{cx * h, cy * h, cz * h} - com));
+    }
+    for (size_t v : c.voxels) {
+        world_.mat[v] = MAT_AIR;
+        world_.damage[v] = 0;
+        world_.chunk[v] = -1;
+    }
+    c.rigid = true;
+    c.dim[0] = dim[0]; c.dim[1] = dim[1]; c.dim[2] = dim[2];
+    c.cells = std::move(cells);
+    c.com = com;
+    c.pos = V3{lo[0] * h, lo[1] * h, lo[2] * h} + com;
+    c.v = V3{};
+    c.w = V3{};
+    c.q = Q{};
+    c.mass = mass;
+    c.invIBody = inverse(inertia);
+    c.radius = radius;
+    c.restTime = 0;
+    c.age = 0;
+    c.cellsDirty = true;
+    voxelsChanged_ = true;
+    return true;
+}
+
+bool Simulation::rigid_substep(Chunk& c, double dt) {
+    const double h = kVoxelSize;
+    constexpr double kRestitution = 0.15, kFriction = 0.6, kSlop = 0.002;
+    c.v.y -= kGravity * dt;
+    c.pos = c.pos + c.v * dt;
+    c.q = integrate(c.q, c.w, dt);
+    const M3 R = to_matrix(c.q);
+    const M3 invI = R * c.invIBody * transpose(R);
+    const double invM = 1.0 / c.mass;
+    struct Contact {
+        V3 r, n;
+        double depth;
+        int32_t cell;     // piece voxel (local index)
+        size_t world;     // static voxel hit, or SIZE_MAX (ground, walls)
+        double energy = 0;
+    };
+    static thread_local std::vector<Contact> cs;
+    cs.clear();
+    static const int dirs[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    for (const Sample& s : c.samples) {
+        const V3 r = R * (V3{s.cx * h, s.cy * h, s.cz * h} - c.com);
+        const V3 p = c.pos + r;
+        // Points within kSlop above a surface count as touching it, so a piece lying flat
+        // pushes up evenly under all its bottom corners instead of tipping about whichever
+        // corner happens to sink in first.
+        const double pc[3] = {p.x / h, (p.y - kSlop) / h, p.z / h};
+        const int cell[3] = {int(std::floor(pc[0])), int(std::floor(pc[1])), int(std::floor(pc[2]))};
+        if (!rigid_solid(cell[0], cell[1], cell[2])) continue;
+        // Leave the solid cell through its nearest empty face.
+        double best = 1e30;
+        int bd = 2;
+        bool found = false;
+        for (int d = 0; d < 6; ++d) {
+            if (rigid_solid(cell[0] + dirs[d][0], cell[1] + dirs[d][1], cell[2] + dirs[d][2])) continue;
+            const int a = d / 2;
+            const double f = pc[a] - cell[a];
+            const double dist = (dirs[d][a] > 0 ? 1.0 - f : f) * h;
+            if (dist < best) { best = dist; bd = d; found = true; }
+        }
+        Contact ct;
+        ct.r = r;
+        ct.cell = s.cell;
+        if (found) {
+            ct.n = V3{double(dirs[bd][0]), double(dirs[bd][1]), double(dirs[bd][2])};
+            ct.depth = best - (bd == 2 ? kSlop : 0.0);
+        } else {
+            ct.n = V3{0, 1, 0};
+            ct.depth = (cell[1] + 1) * h - p.y;
+        }
+        ct.world = (cell[0] >= 0 && cell[1] >= 0 && cell[2] >= 0 && cell[0] < world_.nx && cell[1] < world_.ny && cell[2] < world_.nz)
+                       ? world_.index(cell[0], cell[1], cell[2])
+                       : SIZE_MAX;
+        cs.push_back(ct);
+        if (cs.size() >= 256) break;
+    }
+    if (cs.empty()) return false;
+    // Contacts with the same surface direction act as one: a single impulse at their centre, so a
+    // flat landing pushes straight up and a corner or edge landing tips the piece about it.
+    struct Group {
+        Contact ct;
+        int count = 0;
+        V3 rsum;
+        double depth = 0;
+    };
+    Group groups[6];
+    auto dirIndex = [](const V3& n) {
+        return n.x > 0.5 ? 0 : n.x < -0.5 ? 1 : n.y > 0.5 ? 2 : n.y < -0.5 ? 3 : n.z > 0.5 ? 4 : 5;
+    };
+    for (const Contact& ct : cs) {
+        Group& g = groups[dirIndex(ct.n)];
+        g.ct.n = ct.n;
+        g.rsum = g.rsum + ct.r;
+        g.depth = std::max(g.depth, std::max(ct.depth, 0.0));
+        ++g.count;
+    }
+    std::vector<Contact*> active;
+    for (Group& g : groups)
+        if (g.count) {
+            g.ct.r = g.rsum * (1.0 / g.count);
+            g.ct.depth = g.depth;
+            active.push_back(&g.ct);
+        }
+    for (int pass = 0; pass < 4; ++pass) {
+        for (Contact* ctp : active) {
+            Contact& ct = *ctp;
+            V3 vr = c.v + cross(c.w, ct.r);
+            const double vn = dot(vr, ct.n);
+            if (vn >= 0) continue;
+            const double denom = invM + dot(cross(invI * cross(ct.r, ct.n), ct.r), ct.n);
+            const double e = (pass == 0 && -vn > 1.0) ? kRestitution : 0.0;
+            const double j = -(1.0 + e) * vn / denom;
+            const V3 imp = ct.n * j;
+            c.v = c.v + imp * invM;
+            c.w = c.w + invI * cross(ct.r, imp);
+            if (pass == 0 && -vn > 0.5) ct.energy = 0.5 * j * (-vn);  // slower touches are resting, not impacts
+            vr = c.v + cross(c.w, ct.r);
+            const V3 vt = vr - ct.n * dot(vr, ct.n);
+            const double vtl = length(vt);
+            if (vtl > 1e-9) {
+                const V3 t = vt * (1.0 / vtl);
+                const double dt2 = invM + dot(cross(invI * cross(ct.r, t), ct.r), t);
+                const double jt = std::min(vtl / dt2, kFriction * j);
+                const V3 fi = t * (-jt);
+                c.v = c.v + fi * invM;
+                c.w = c.w + invI * cross(ct.r, fi);
+            }
+        }
+    }
+    // Push the piece out of the deepest overlap along each axis direction.
+    c.pos = c.pos + V3{groups[0].depth - groups[1].depth, groups[2].depth - groups[3].depth, groups[4].depth - groups[5].depth};
+    // Impact damage: a share of the energy lost in the collision, half to each side, spread over
+    // the contact points of that direction.
+    if (tuning_.impactAbsorbed > 0.f) {
+        for (const Contact& ct : cs) {
+            const Group& g = groups[dirIndex(ct.n)];
+            const double e = g.ct.energy / g.count;
+            if (e < 0.02) continue;
+            const double share = tuning_.impactAbsorbed * e * 0.5;
+            const uint32_t cellv = c.cells[size_t(ct.cell)];
+            const uint8_t m = uint8_t(cellv & 0xff);
+            if (m) {
+                const double dmg = ((cellv >> 8) & 0xff) / 255.0 + share / material(m).impactEnergy;
+                if (dmg >= 0.999) {
+                    c.cells[size_t(ct.cell)] = 0;
+                    ++stats_.failedVoxels;
+                } else {
+                    c.cells[size_t(ct.cell)] = m | (uint32_t(dmg * 255.0 + 0.5) << 8);
+                }
+                c.cellsDirty = true;
+            }
+            if (ct.world != SIZE_MAX) hit_voxel(ct.world, share);
+        }
+    }
+    return true;
+}
+
+bool Simulation::advance_rigid(Chunk& c, double dt) {
+    const double h = kVoxelSize;
+    c.age += dt;
+    const double speed = length(c.v) + length(c.w) * c.radius;
+    const int n = std::clamp(int(std::ceil(std::max(speed * dt / (0.3 * h), dt / 0.008))), 1, 40);
+    bool touching = false;
+    for (int i = 0; i < n; ++i) touching = rigid_substep(c, dt / n);
+    if (touching) c.w = c.w * std::exp(-(length(c.v) < 0.5 ? 8.0 : 1.5) * dt);  // rolling friction: lets tumbles die out
+    const bool slow = length(c.v) < 0.25 && length(c.w) < 0.8;
+    c.restTime = (touching && slow) ? c.restTime + dt : 0.0;
+    if (c.restTime >= 0.2 || c.age > 10.0) {
+        land_rigid(c);
+        return true;
+    }
+    return false;
+}
+
+// Puts a resting piece back into the grid: turned to the nearest of the 24 axis-aligned
+// orientations, moved onto the voxel lattice, lifted out of any overlap and lowered onto its support.
+void Simulation::land_rigid(Chunk& c) {
+    const double h = kVoxelSize;
+    const M3 R = to_matrix(c.q);
+    M3 best;
+    double bestScore = -1e30;
+    const int perms[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+    const int permSign[6] = {1, -1, -1, 1, 1, -1};
+    for (int pi = 0; pi < 6; ++pi)
+        for (int sg = 0; sg < 8; ++sg) {
+            const double s[3] = {(sg & 1) ? -1.0 : 1.0, (sg & 2) ? -1.0 : 1.0, (sg & 4) ? -1.0 : 1.0};
+            if (permSign[pi] * s[0] * s[1] * s[2] < 0) continue;  // keep proper rotations only
+            M3 t;
+            for (int i = 0; i < 9; ++i) t.m[i] = 0;
+            for (int row = 0; row < 3; ++row) t.m[row * 3 + perms[pi][row]] = s[row];
+            double score = 0;
+            for (int i = 0; i < 9; ++i) score += t.m[i] * R.m[i];
+            if (score > bestScore) { bestScore = score; best = t; }
+        }
+    struct Cell { int x, y, z; uint32_t packed; };
+    std::vector<Cell> out;
+    out.reserve(c.cells.size() / 4 + 8);
+    double shift[3] = {0, 0, 0};
+    bool first = true;
+    for (int z = 0; z < c.dim[2]; ++z)
+        for (int y = 0; y < c.dim[1]; ++y)
+            for (int x = 0; x < c.dim[0]; ++x) {
+                const uint32_t pk = c.cells[size_t(x + c.dim[0] * (y + c.dim[1] * z))];
+                if (!(pk & 0xff)) continue;
+                const V3 w = c.pos + best * (V3{(x + 0.5) * h, (y + 0.5) * h, (z + 0.5) * h} - c.com);
+                const double a[3] = {w.x / h - 0.5, w.y / h - 0.5, w.z / h - 0.5};
+                if (first) {
+                    for (int k = 0; k < 3; ++k) shift[k] = std::round(a[k]) - a[k];
+                    first = false;
+                }
+                out.push_back({int(std::lround(a[0] + shift[0])), int(std::lround(a[1] + shift[1])),
+                               int(std::lround(a[2] + shift[2])), pk});
+            }
+    c.voxels.clear();
+    if (out.empty()) return;
+    int dx = 0, dy = 0, dz = 0;
+    int lo[3] = {1 << 30, 1 << 30, 1 << 30}, hi[3] = {-(1 << 30), -(1 << 30), -(1 << 30)};
+    for (const Cell& k : out) {
+        lo[0] = std::min(lo[0], k.x); hi[0] = std::max(hi[0], k.x);
+        lo[1] = std::min(lo[1], k.y); hi[1] = std::max(hi[1], k.y);
+        lo[2] = std::min(lo[2], k.z); hi[2] = std::max(hi[2], k.z);
+    }
+    if (lo[0] < 0) dx = -lo[0]; else if (hi[0] >= world_.nx) dx = world_.nx - 1 - hi[0];
+    if (lo[2] < 0) dz = -lo[2]; else if (hi[2] >= world_.nz) dz = world_.nz - 1 - hi[2];
+    auto overlaps = [&](int ox, int oy, int oz) {
+        for (const Cell& k : out)
+            if (rigid_solid(k.x + ox, k.y + oy, k.z + oz)) return true;
+        return false;
+    };
+    dy = std::max(0, -lo[1]);
+    while (dy < world_.ny && overlaps(dx, dy, dz)) ++dy;
+    // Lower onto whatever is underneath.
+    for (;;) {
+        bool supported = false;
+        for (const Cell& k : out)
+            if (rigid_solid(k.x + dx, k.y + dy - 1 + 0, k.z + dz)) { supported = true; break; }
+        if (supported || dy <= -lo[1]) break;
+        --dy;
+    }
+    for (const Cell& k : out) {
+        const int x = k.x + dx, y = k.y + dy, z = k.z + dz;
+        if (!world_.inside(x, y, z)) continue;
+        const size_t v = world_.index(x, y, z);
+        world_.mat[v] = uint8_t(k.packed & 0xff);
+        world_.damage[v] = float((k.packed >> 8) & 0xff) / 255.f;
+        world_.chunk[v] = -1;
+        c.voxels.push_back(v);
+    }
+    voxelsChanged_ = true;
 }
 
 void Simulation::update_chunks(double dt) {
     const float h = kVoxelSize;
     for (size_t ci = 0; ci < chunks_.size();) {
         Chunk& c = chunks_[ci];
+        if (c.rigid) {
+            if (advance_rigid(c, dt)) {
+                if (int(c.voxels.size()) < tuning_.smallDebrisVoxels) pendingLanded_ += int(c.voxels.size());
+                else topologyDirty_ = true;
+                voxelsChanged_ = true;
+                chunks_.erase(chunks_.begin() + long(ci));
+            } else {
+                ++ci;
+            }
+            continue;
+        }
         c.vy -= float(kGravity * dt);
         c.fall += -c.vy * float(dt);
         bool landed = false;
@@ -349,8 +703,8 @@ void Simulation::rebuild_topology() {
     // Every other static solid piece starts falling as one block.
     std::vector<uint8_t> seen = grounded;
     size_t solid = 0;
+    for (size_t v = 0; v < n; ++v) solid += world_.mat[v] ? 1 : 0;
     for (size_t v = 0; v < n; ++v) {
-        if (world_.mat[v]) ++solid;
         if (seen[v] || !world_.mat[v] || world_.chunk[v] >= 0) continue;
         Chunk c;
         c.id = nextChunkId_++;
@@ -363,6 +717,7 @@ void Simulation::rebuild_topology() {
             visit(seen, u, [&](size_t w) { stack.push_back(w); });
         }
         for (size_t u : c.voxels) world_.chunk[u] = c.id;
+        make_rigid(c);
         chunks_.push_back(std::move(c));
         voxelsChanged_ = true;
     }
@@ -474,6 +829,23 @@ void Simulation::check_stress() {
 void Simulation::publish() {
     std::lock_guard lk(pubMu_);
     pub_.stats = stats_;
+    pub_.debris.clear();
+    for (Chunk& c : chunks_) {
+        if (!c.rigid) continue;
+        if (c.cellsDirty || !c.shared) {
+            c.shared = std::make_shared<const std::vector<uint32_t>>(c.cells);
+            c.cellsDirty = false;
+        }
+        DebrisPose d;
+        d.id = c.id;
+        const double h = kVoxelSize;
+        d.pos[0] = float(c.pos.x / h); d.pos[1] = float(c.pos.y / h); d.pos[2] = float(c.pos.z / h);
+        d.quat[0] = float(c.q.w); d.quat[1] = float(c.q.x); d.quat[2] = float(c.q.y); d.quat[3] = float(c.q.z);
+        d.com[0] = float(c.com.x / h); d.com[1] = float(c.com.y / h); d.com[2] = float(c.com.z / h);
+        d.dim[0] = c.dim[0]; d.dim[1] = c.dim[1]; d.dim[2] = c.dim[2];
+        d.cells = c.shared;
+        pub_.debris.push_back(std::move(d));
+    }
     if (!voxelsChanged_ && !stressChanged_) {
         ++pub_.version;
         return;

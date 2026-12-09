@@ -3,6 +3,7 @@
 #include <imgui.h>
 #include <imgui_impl_vulkan.h>
 
+#include <cmath>
 #include <cstring>
 
 namespace {
@@ -33,29 +34,24 @@ void Renderer::init(VkContext& ctx, int nx, int ny, int nz) {
     pci.queueFamilyIndex = ctx.queueFamily;
     VK_CHECK(vkCreateCommandPool(dev, &pci, nullptr, &pool_));
 
-    VkDescriptorSetLayoutBinding binds[2]{};
-    for (int i = 0; i < 2; ++i) {
+    VkDescriptorSetLayoutBinding binds[3]{};
+    for (int i = 0; i < 3; ++i) {
         binds[i].binding = uint32_t(i);
-        binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        binds[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         binds[i].descriptorCount = 1;
         binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    lci.bindingCount = 2;
+    lci.bindingCount = 3;
     lci.pBindings = binds;
     VK_CHECK(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &setLayout_));
 
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2};
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = 1;
-    dpci.poolSizeCount = 1;
-    dpci.pPoolSizes = &ps;
+    dpci.maxSets = 2;  // one per frame in flight: each has its own debris buffer
+    dpci.poolSizeCount = 2;
+    dpci.pPoolSizes = ps;
     VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &descPool_));
-    VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    dai.descriptorPool = descPool_;
-    dai.descriptorSetCount = 1;
-    dai.pSetLayouts = &setLayout_;
-    VK_CHECK(vkAllocateDescriptorSets(dev, &dai, &set_));
 
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants)};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -118,6 +114,21 @@ void Renderer::init(VkContext& ctx, int nx, int ny, int nz) {
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         VK_CHECK(vkCreateSemaphore(dev, &sci, nullptr, &f.acquired));
         f.staging = create_buffer(voxelBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
+        f.debris = create_buffer(VkDeviceSize(kDebrisHeaderWords + kDebrisCellWords) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+        std::memset(f.debris.mapped, 0, kDebrisHeaderWords * 4);
+        VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dai.descriptorPool = descPool_;
+        dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &setLayout_;
+        VK_CHECK(vkAllocateDescriptorSets(dev, &dai, &f.set));
+        VkDescriptorBufferInfo bi{f.debris.buffer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wr.dstSet = f.set;
+        wr.dstBinding = 2;
+        wr.descriptorCount = 1;
+        wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr.pBufferInfo = &bi;
+        vkUpdateDescriptorSets(dev, 1, &wr, 0, nullptr);
     }
     if (ctx.swapchain) on_swapchain_recreated();
 }
@@ -163,16 +174,18 @@ void Renderer::create_output(uint32_t w, uint32_t h) {
 
     VkDescriptorImageInfo ii[2] = {{VK_NULL_HANDLE, output_.view, VK_IMAGE_LAYOUT_GENERAL},
                                    {VK_NULL_HANDLE, voxels_.view, VK_IMAGE_LAYOUT_GENERAL}};
-    VkWriteDescriptorSet wr[2]{};
-    for (int i = 0; i < 2; ++i) {
-        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        wr[i].dstSet = set_;
-        wr[i].dstBinding = uint32_t(i);
-        wr[i].descriptorCount = 1;
-        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        wr[i].pImageInfo = &ii[i];
-    }
-    vkUpdateDescriptorSets(ctx_->device, 2, wr, 0, nullptr);
+    VkWriteDescriptorSet wr[4]{};
+    for (int f = 0; f < 2; ++f)
+        for (int i = 0; i < 2; ++i) {
+            VkWriteDescriptorSet& w = wr[f * 2 + i];
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = frames_[f].set;
+            w.dstBinding = uint32_t(i);
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            w.pImageInfo = &ii[i];
+        }
+    vkUpdateDescriptorSets(ctx_->device, 4, wr, 0, nullptr);
 }
 
 void Renderer::destroy_image(Image& img) {
@@ -217,7 +230,48 @@ void Renderer::set_voxels(const std::vector<uint32_t>& voxels) {
     uploadPending_ = true;
 }
 
-void Renderer::record_scene(VkCommandBuffer cmd, const View& v, Buffer& staging, uint32_t queryBase) {
+void Renderer::set_debris(const std::vector<DebrisPose>& debris) { debris_ = debris; }
+
+// Writes the debris pieces into this frame's buffer: word 0 = count; from word 4, 24 words per
+// piece (position, cell offset, three rows of the world -> local rotation with the grid size
+// beside them, centre of mass, bounding radius); the pieces' cells follow the header block.
+void Renderer::write_debris(Frame& f) {
+    uint32_t* w = static_cast<uint32_t*>(f.debris.mapped);
+    auto fl = [](float x) { uint32_t u; std::memcpy(&u, &x, 4); return u; };
+    uint32_t count = 0, cellWord = kDebrisHeaderWords;
+    for (const DebrisPose& d : debris_) {
+        if (count >= uint32_t(kMaxDebris) || !d.cells) break;
+        const uint32_t n = uint32_t(d.cells->size());
+        if (n != uint32_t(d.dim[0]) * uint32_t(d.dim[1]) * uint32_t(d.dim[2])) continue;
+        if (cellWord + n > kDebrisHeaderWords + kDebrisCellWords) break;
+        std::memcpy(w + cellWord, d.cells->data(), size_t(n) * 4);
+        // Rotation local -> world from the quaternion; the shader needs its transpose (world -> local).
+        const float qw = d.quat[0], qx = d.quat[1], qy = d.quat[2], qz = d.quat[3];
+        const float R[9] = {1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qw * qz), 2 * (qx * qz + qw * qy),
+                            2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qw * qx),
+                            2 * (qx * qz - qw * qy), 2 * (qy * qz + qw * qx), 1 - 2 * (qx * qx + qy * qy)};
+        float radius = 0;
+        for (int a = 0; a < 3; ++a) radius += (float(d.dim[a]) * 0.5f) * (float(d.dim[a]) * 0.5f);
+        radius = std::sqrt(radius) + 1.0f;
+        uint32_t* h = w + 4 + count * 24;
+        h[0] = fl(d.pos[0]); h[1] = fl(d.pos[1]); h[2] = fl(d.pos[2]); h[3] = cellWord;
+        for (int row = 0; row < 3; ++row) {
+            h[4 + row * 4 + 0] = fl(R[0 * 3 + row]);  // row `row` of R^T is column `row` of R
+            h[4 + row * 4 + 1] = fl(R[1 * 3 + row]);
+            h[4 + row * 4 + 2] = fl(R[2 * 3 + row]);
+            h[4 + row * 4 + 3] = uint32_t(d.dim[row]);
+        }
+        h[16] = fl(d.com[0]); h[17] = fl(d.com[1]); h[18] = fl(d.com[2]); h[19] = fl(radius);
+        cellWord += n;
+        ++count;
+    }
+    w[0] = count;
+    vmaFlushAllocation(ctx_->allocator, f.debris.alloc, 0, VK_WHOLE_SIZE);
+}
+
+void Renderer::record_scene(VkCommandBuffer cmd, const View& v, Frame& frame, uint32_t queryBase) {
+    Buffer& staging = frame.staging;
+    write_debris(frame);
     vkCmdResetQueryPool(cmd, queries_, queryBase, 2);
     if (uploadPending_) {
         std::memcpy(staging.mapped, pending_.data(), pending_.size() * 4);
@@ -270,7 +324,7 @@ void Renderer::record_scene(VkCommandBuffer cmd, const View& v, Buffer& staging,
 
     vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queries_, queryBase);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set_, 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &frame.set, 0, nullptr);
     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, (output_.extent.width + 7) / 8, (output_.extent.height + 7) / 8, 1);
     vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queries_, queryBase + 1);
@@ -304,7 +358,7 @@ bool Renderer::draw_frame(const View& view, ImDrawData* ui) {
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
-    record_scene(cmd, view, f.staging, 2 * frameIndex_);
+    record_scene(cmd, view, f, 2 * frameIndex_);
 
     VkImage swapImg = ctx_->swapImages[imageIndex];
     image_barrier(cmd, swapImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -382,7 +436,7 @@ void Renderer::render_offscreen(const View& view, uint32_t w, uint32_t h, std::v
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_CHECK(vkBeginCommandBuffer(f.cmd, &bi));
-    record_scene(f.cmd, view, f.staging, 4);
+    record_scene(f.cmd, view, f, 4);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {w, h, 1};
@@ -411,6 +465,7 @@ void Renderer::shutdown() {
         vkDestroyFence(dev, f.fence, nullptr);
         vkDestroySemaphore(dev, f.acquired, nullptr);
         vmaDestroyBuffer(ctx_->allocator, f.staging.buffer, f.staging.alloc);
+        vmaDestroyBuffer(ctx_->allocator, f.debris.buffer, f.debris.alloc);
     }
     for (VkSemaphore s : renderDone_) vkDestroySemaphore(dev, s, nullptr);
     destroy_image(output_);

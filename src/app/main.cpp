@@ -227,6 +227,70 @@ int run_selftest(const char* outPath, bool validation) {
     for (size_t i = 0; i < 4; ++i) shoot(shots[i].name, shots[i].mode, shots[i].view, 1920, 1080, i == 3);
     std::fprintf(f, "  },\n");
 
+    {
+        // Rotating-debris drawing (STATUS #11): empty world (ground and sky only), a 6x2x2 concrete
+        // piece floating in open air. Compare each render pixel by pixel with the empty baseline.
+        Camera dcam;
+        dcam.pos[0] = 9.0f; dcam.pos[1] = 0.9f; dcam.pos[2] = 4.5f;  // metres, outside the room
+        dcam.yaw = 0.f; dcam.pitch = -0.25f;
+        UiState dui;
+        dui.mode = 0;
+        Renderer::View dv;
+        fill_view(dv, dcam, dui, 0.0, none);
+        const uint32_t dw = 640, dh = 360;
+        renderer.set_debris({});
+        renderer.set_voxels(std::vector<uint32_t>(size_t(kNX) * kNY * kNZ, 0u));
+        std::vector<uint8_t> base, pxU, pxR;
+        renderer.render_offscreen(dv, dw, dh, base);
+        const double baseline = image_stats(base, 0, 0).nonSky;
+
+        DebrisPose dp;
+        dp.id = 1;
+        dp.pos[0] = 90.f; dp.pos[1] = 5.f; dp.pos[2] = 60.f;  // centre of mass, voxel units (bottom ~4 above ground)
+        dp.com[0] = 3.f; dp.com[1] = 1.f; dp.com[2] = 1.f;
+        dp.dim[0] = 6; dp.dim[1] = 2; dp.dim[2] = 2;
+        dp.cells = std::make_shared<const std::vector<uint32_t>>(size_t(6 * 2 * 2), uint32_t(MAT_CONCRETE));
+        renderer.set_debris({dp});
+        renderer.render_offscreen(dv, dw, dh, pxU);
+
+        // 90 degrees about the vertical axis, then 45 degrees about z (applied first, in the world frame).
+        const double h90 = 0.78539816339744831, h45 = 0.39269908169872414;  // half angles
+        const double qy[4] = {std::cos(h90), 0, std::sin(h90), 0}, qz[4] = {std::cos(h45), 0, 0, std::sin(h45)};
+        // q = qy * qz
+        dp.quat[0] = float(qy[0] * qz[0] - qy[1] * qz[1] - qy[2] * qz[2] - qy[3] * qz[3]);
+        dp.quat[1] = float(qy[0] * qz[1] + qy[1] * qz[0] + qy[2] * qz[3] - qy[3] * qz[2]);
+        dp.quat[2] = float(qy[0] * qz[2] - qy[1] * qz[3] + qy[2] * qz[0] + qy[3] * qz[1]);
+        dp.quat[3] = float(qy[0] * qz[3] + qy[1] * qz[2] - qy[2] * qz[1] + qy[3] * qz[0]);
+        renderer.set_debris({dp});
+        renderer.render_offscreen(dv, dw, dh, pxR);
+
+        const size_t np = size_t(dw) * dh;
+        std::vector<uint8_t> chU(np, 0), chR(np, 0);
+        double cuX = 0, cuY = 0, crX = 0, crY = 0;
+        size_t nU = 0, nR = 0, nDiff = 0, nEither = 0;
+        auto differs = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, size_t i) {
+            for (int c = 0; c < 4; ++c)
+                if (a[i * 4 + c] != b[i * 4 + c]) return true;
+            return false;
+        };
+        for (size_t i = 0; i < np; ++i) {
+            const double x = (double(i % dw) + 0.5) / dw, y = (double(i / dw) + 0.5) / dh;
+            if (differs(pxU, base, i)) { chU[i] = 1; ++nU; cuX += x; cuY += y; }
+            if (differs(pxR, base, i)) { chR[i] = 1; ++nR; crX += x; crY += y; }
+            if (chU[i] || chR[i]) { ++nEither; if (chU[i] != chR[i]) ++nDiff; }
+        }
+        const double upFrac = double(nU) / double(np), roFrac = double(nR) / double(np);
+        if (nU) { cuX /= nU; cuY /= nU; }
+        if (nR) { crX /= nR; crY /= nR; }
+        const bool inside = nU && nR && cuX >= 0 && cuX <= 1 && cuY >= 0 && cuY <= 1 && crX >= 0 && crX <= 1 && crY >= 0 && crY <= 1;
+        const bool pass = upFrac > 0.002 && roFrac > 0.002 && nEither && double(nDiff) >= 0.01 * double(nEither) && inside;
+        std::fprintf(f, "  \"debris_render\": {\"baseline_non_sky\": %.4f, \"upright_changed_fraction\": %.5f, \"rotated_changed_fraction\": %.5f, "
+                        "\"upright_centroid_x\": %.4f, \"upright_centroid_y\": %.4f, \"rotated_centroid_x\": %.4f, \"rotated_centroid_y\": %.4f, "
+                        "\"mask_diff_fraction\": %.4f, \"debris_pass\": %s},\n",
+                     baseline, upFrac, roFrac, cuX, cuY, crX, crY, nEither ? double(nDiff) / double(nEither) : 0.0, pass ? "true" : "false");
+        renderer.set_debris({});
+    }
+
     // Knock a hole through the -x wall under a roof beam and let the structure respond.
     sim.tuning().tickBudgetMs = 50;
     sim.damage_sphere(2.1f, 1.2f, 4.2f, 0.6f, 2.0f);
@@ -383,6 +447,7 @@ int main(int argc, char** argv) {
                     uploaded = snap.voxelVersion;
                 }
             }
+            renderer.set_debris(snap.debris);
 
             // Hover: under the mouse, or the screen centre while looking around.
             int ww, wh;

@@ -323,6 +323,113 @@ void test_impact_damage() {
     CHECK(onFailed > 0 || onDamage > 0.f);
 }
 
+size_t solid_count(const World& w) {
+    size_t n = 0;
+    for (size_t v = 0; v < w.count(); ++v) n += w.mat[v] != MAT_AIR;
+    return n;
+}
+
+// Rotation angle (rad) of a (w, x, y, z) quaternion away from identity.
+float quat_angle(const float q[4]) {
+    return 2.f * std::acos(std::min(1.f, std::fabs(q[0])));
+}
+
+// A 1x1x8 beam falls with one end over a ledge and the other over open floor: it must tumble
+// (rotate), come to rest, keep every voxel and not start falling again.
+void test_rigid_tumbling() {
+    Simulation sim(16, 40, 16);
+    World& w = sim.world();
+    w.fill(0, 0, 0, 15, 1, 15, MAT_CONCRETE);   // slab y 0..1
+    w.fill(4, 2, 8, 6, 4, 10, MAT_CONCRETE);    // 3x3x3 ledge
+    w.fill(6, 10, 9, 13, 10, 9, MAT_CONCRETE);  // beam along x, only x = 6 over the ledge
+    sim.tuning().impactAbsorbed = 0.f;
+    sim.structure_changed();
+    const size_t before = solid_count(sim.world());
+    Simulation::Snapshot snap;
+    float maxAngle = 0.f;
+    size_t maxPieces = 0;
+    int steps = 0;
+    do {
+        sim.step(0.016);
+        ++steps;
+        sim.fetch(snap);
+        maxPieces = std::max(maxPieces, snap.debris.size());
+        for (const DebrisPose& d : snap.debris) maxAngle = std::max(maxAngle, quat_angle(d.quat));
+    } while (sim.stats().fallingChunks > 0 && steps < 800);
+    const size_t after = solid_count(sim.world());
+    std::printf("    settled after %d steps, max rotation %.3f rad, max in-flight pieces %zu, solid %zu -> %zu\n", steps,
+                maxAngle, maxPieces, before, after);
+    CHECK(maxAngle > 0.05f);
+    CHECK(sim.stats().fallingChunks == 0);
+    CHECK(after == before);
+    bool restarted = false;
+    for (int i = 0; i < 30; ++i) {
+        sim.step(0.016);
+        restarted = restarted || sim.stats().fallingChunks != 0;
+    }
+    CHECK(!restarted);
+}
+
+// Same scene as test 4 with rotation switched off: no rigid pieces are ever published.
+void test_rotation_off() {
+    Simulation sim(16, 40, 16);
+    World& w = sim.world();
+    w.fill(0, 0, 0, 15, 0, 15, MAT_CONCRETE);
+    w.fill(6, 20, 6, 8, 22, 8, MAT_CONCRETE);
+    sim.tuning().rotatingDebris = false;
+    sim.structure_changed();
+    const size_t before = solid_count(sim.world());
+    Simulation::Snapshot snap;
+    size_t maxPieces = 0;
+    int steps = 0;
+    do {
+        sim.step(0.016);
+        ++steps;
+        sim.fetch(snap);
+        maxPieces = std::max(maxPieces, snap.debris.size());
+    } while (sim.stats().fallingChunks > 0 && steps < 300);
+    const size_t after = solid_count(sim.world());
+    std::printf("    landed after %d steps, max debris pieces %zu, solid %zu -> %zu\n", steps, maxPieces, before, after);
+    CHECK(maxPieces == 0);
+    CHECK(sim.stats().fallingChunks == 0);
+    CHECK(after == before);
+}
+
+// A 3x3x3 block dropped flat from 20 voxels up must not pick up a tilt, and must land exactly.
+void test_rigid_straight_drop() {
+    Simulation sim(16, 60, 16);
+    World& w = sim.world();
+    w.fill(0, 0, 0, 15, 1, 15, MAT_CONCRETE);  // slab y 0..1
+    w.fill(6, 22, 6, 8, 24, 8, MAT_CONCRETE);  // 20 voxels above the slab top
+    sim.tuning().impactAbsorbed = 0.f;
+    sim.structure_changed();
+    Simulation::Snapshot snap;
+    float maxAngle = 0.f;
+    size_t maxPieces = 0;
+    int steps = 0;
+    do {
+        sim.step(0.016);
+        ++steps;
+        sim.fetch(snap);
+        maxPieces = std::max(maxPieces, snap.debris.size());
+        for (const DebrisPose& d : snap.debris) maxAngle = std::max(maxAngle, quat_angle(d.quat));
+    } while (sim.stats().fallingChunks > 0 && steps < 800);
+    for (int i = 0; i < 20; ++i) sim.step(0.016);
+    bool onSlab = true, oldGone = true;
+    for (int y = 2; y <= 4; ++y)
+        for (int z = 6; z <= 8; ++z)
+            for (int x = 6; x <= 8; ++x) onSlab = onSlab && sim.world().solid(x, y, z);
+    for (int y = 5; y < 60; ++y)
+        for (int z = 0; z < 16; ++z)
+            for (int x = 0; x < 16; ++x) oldGone = oldGone && !sim.world().solid(x, y, z);
+    std::printf("    landed after %d steps, max rotation %.4f rad, max in-flight pieces %zu, onSlab %d, oldGone %d\n",
+                steps, maxAngle, maxPieces, int(onSlab), int(oldGone));
+    CHECK(sim.stats().fallingChunks == 0);
+    CHECK(maxAngle < 0.02f);
+    CHECK(onSlab);
+    CHECK(oldGone);
+}
+
 struct Test {
     const char* name;
     std::function<void()> fn;
@@ -342,6 +449,9 @@ int main() {
         {"8 GPU solve matches CPU", test_gpu_matches_cpu},
         {"9 small debris batching", test_small_debris_batching},
         {"10 impact damage", test_impact_damage},
+        {"11 rigid debris tumbles and settles", test_rigid_tumbling},
+        {"12 rotation off keeps old path", test_rotation_off},
+        {"13 straight drop stays straight", test_rigid_straight_drop},
     };
     int failed = 0;
     for (const Test& t : tests) {

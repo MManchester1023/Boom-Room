@@ -9,8 +9,10 @@
 #include <vector>
 
 #include "core/thread_pool.h"
+#include "sim/debris_types.h"
 #include "sim/fem.h"
 #include "sim/gpu_fem.h"
+#include "sim/rigid.h"
 #include "sim/world.h"
 
 // Destruction simulation for M1: load paths (FemSolver), damage, failure and collapse.
@@ -52,6 +54,13 @@ public:
         // over the touching voxels; each voxel's damage is its share / the material's
         // impactEnergy. 0 = landings do no damage (guess).
         float impactAbsorbed = 0.1f;
+        // Pieces that tumble as rigid bodies (up to maxRigidChunks at a time, each at most
+        // maxRigidCells local grid cells and maxRigidSamples contact points); anything bigger
+        // falls straight down as before. false = nothing tumbles (guesses).
+        bool rotatingDebris = true;
+        int maxRigidChunks = 32;
+        int maxRigidCells = 200000;
+        int maxRigidSamples = 3000;
     };
 
     struct Stats {
@@ -86,6 +95,7 @@ public:
         std::vector<uint32_t> voxels;   // RGBA8: material, damage*255, utilization*127.5 (0..2), flags
         std::vector<float> s1, s3, util;  // stress readouts per voxel (Pa, Pa, -)
         Stats stats;
+        std::vector<DebrisPose> debris;  // rotating pieces, outside the voxel image
     };
     static constexpr uint32_t kFlagFalling = 1;
 
@@ -119,17 +129,42 @@ public:
     Tuning& tuning() { return tuning_; }
 
 private:
+    // A piece cut off from the ground. Small ones are rigid bodies that tumble (their voxels are
+    // out of the world grid while they fly); big ones fall straight down inside the grid.
+    struct Sample {
+        int16_t cx, cy, cz;  // corner on the local lattice
+        int32_t cell;        // local index of a surface voxel owning the corner
+    };
     struct Chunk {
         int32_t id;
         std::vector<size_t> voxels;
         float vy = 0;       // m/s, negative = down
         float fall = 0;     // distance fallen since the last whole-voxel move, m
+        // Rigid body state (rigid == true).
+        bool rigid = false;
+        int dim[3] = {0, 0, 0};
+        std::vector<uint32_t> cells;  // local grid, RGBA8 like the world image
+        std::vector<Sample> samples;  // surface corners used for contact
+        V3 com, pos, v, w;            // com: local (m); pos: world (m)
+        Q q;
+        M3 invIBody;
+        double mass = 0, radius = 0, restTime = 0, age = 0;
+        bool cellsDirty = true;
+        std::shared_ptr<const std::vector<uint32_t>> shared;
     };
 
     void thread_main();
     void apply_edits();
     void update_chunks(double dt);
     void apply_impact(const Chunk& c);
+    bool make_rigid(Chunk& c);
+    // Advances a rigid piece by dt; returns true once it has come to rest and been put back in the grid.
+    bool advance_rigid(Chunk& c, double dt);
+    // One small step of a rigid piece; returns true if it touches something afterwards.
+    bool rigid_substep(Chunk& c, double dt);
+    void hit_voxel(size_t v, double energyShare);
+    void land_rigid(Chunk& c);
+    bool rigid_solid(int x, int y, int z) const;
     void rebuild_topology();
     void check_stress();
     bool solve_done() const {

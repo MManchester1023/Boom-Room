@@ -3,6 +3,7 @@
 #include <vector>
 
 #include "render/vk_context.h"
+#include "sim/debris_types.h"
 
 struct ImDrawData;
 
@@ -29,6 +30,12 @@ public:
 
     // Copies the voxel data (RGBA8 per voxel, see Simulation::Snapshot) for the next frame.
     void set_voxels(const std::vector<uint32_t>& voxels);
+    // Rotating debris pieces drawn on top of the grid (STATUS #11); replaces the previous list.
+    // Pieces beyond kMaxDebris, or past the cell budget, are not drawn.
+    void set_debris(const std::vector<DebrisPose>& debris);
+    static constexpr int kMaxDebris = 32;
+    static constexpr uint32_t kDebrisHeaderWords = 1024;     // count + per-piece headers (24 words each)
+    static constexpr uint32_t kDebrisCellWords = 1u << 21;   // cells of all pieces together
 
     // Window path. Returns false when the swapchain must be recreated.
     bool draw_frame(const View& view, ImDrawData* ui);
@@ -56,13 +63,16 @@ private:
         VkFence fence = VK_NULL_HANDLE;
         VkSemaphore acquired = VK_NULL_HANDLE;
         Buffer staging;
+        Buffer debris;                 // debris headers and cells, read by the shader
+        VkDescriptorSet set = VK_NULL_HANDLE;
         bool queried = false;
     };
 
     void create_output(uint32_t w, uint32_t h);
     void destroy_image(Image& img);
     Buffer create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool hostRead);
-    void record_scene(VkCommandBuffer cmd, const View& view, Buffer& staging, uint32_t queryBase);
+    void record_scene(VkCommandBuffer cmd, const View& view, Frame& frame, uint32_t queryBase);
+    void write_debris(Frame& frame);
     void read_timestamps(uint32_t queryBase);
 
     VkContext* ctx_ = nullptr;
@@ -70,7 +80,7 @@ private:
     VkCommandPool pool_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkDescriptorPool descPool_ = VK_NULL_HANDLE;
-    VkDescriptorSet set_ = VK_NULL_HANDLE;
+    std::vector<DebrisPose> debris_;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     VkQueryPool queries_ = VK_NULL_HANDLE;
