@@ -194,6 +194,51 @@ void Simulation::fail_voxel(size_t v) {
     voxelsChanged_ = true;
 }
 
+// A failed voxel next to open air flies off as a one-voxel rigid piece instead of vanishing: moved
+// one voxel into the free space, pushed outward with a little random speed and spin. Returns false
+// (caller deletes the voxel as before) when fragments are off, too many are alive, or it is enclosed.
+bool Simulation::spawn_fragment(size_t v) {
+    if (!tuning_.fragments || !tuning_.rotatingDebris || !world_.mat[v] || world_.chunk[v] >= 0) return false;
+    int alive = 0;
+    for (const Chunk& o : chunks_) alive += o.fragment ? 1 : 0;
+    if (alive >= tuning_.maxFragments) return false;
+    int x, y, z;
+    world_.coords(v, x, y, z);
+    static const int nb[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    int freeDirs[6], nFree = 0;
+    for (int k = 0; k < 6; ++k) {
+        const int a = x + nb[k][0], b = y + nb[k][1], c = z + nb[k][2];
+        if (!world_.inside(a, b, c) || b < 1) continue;
+        if (world_.mat[world_.index(a, b, c)] == MAT_AIR) freeDirs[nFree++] = k;
+    }
+    if (nFree == 0) return false;
+    auto U = [&](double lo, double hi) { return lo + (hi - lo) * std::uniform_real_distribution<double>(0, 1)(fragRng_); };
+    const int dir = freeDirs[int(U(0, nFree - 0.001))];
+    Chunk c;
+    c.id = nextChunkId_++;
+    c.voxels = {v};
+    world_.chunk[v] = c.id;
+    if (!make_rigid(c)) {
+        world_.chunk[v] = -1;
+        --nextChunkId_;
+        return false;
+    }
+    c.fragment = true;
+    const double h = kVoxelSize;
+    const V3 d{double(nb[dir][0]), double(nb[dir][1]), double(nb[dir][2])};
+    c.pos = c.pos + d * h;
+    c.v = d * (double(tuning_.fragmentSpeed) * U(0.3, 1.0)) + V3{U(-0.3, 0.3), U(0.0, 0.6), U(-0.3, 0.3)};
+    c.w = V3{U(-4, 4), U(-4, 4), U(-4, 4)};
+    ++stats_.failedVoxels;
+    ++stats_.fragmentsSpawned;
+    shockPending_ = true;
+    topologyDirty_ = true;
+    voxelsChanged_ = true;
+    if (trackLost_) lost_[v] = 1;
+    chunks_.push_back(std::move(c));
+    return true;
+}
+
 void Simulation::apply_edits() {
     std::vector<Edit> edits;
     {
@@ -965,12 +1010,17 @@ void Simulation::check_stress() {
     // check counts shockFactor times over. The views still show the static load.
     const float extra = shockPending_ ? tuning_.shockFactor - 1.f : 0.f;
     shockPending_ = false;
+    std::vector<size_t> failing;
     for (size_t e = 0; e < elemStress_.size(); ++e) {
         const size_t v = size_t(fem_.element_voxel(e));
         const float u = elemStress_[e].utilization;
         const float ue = u + extra * std::max(0.f, u - prevUtil_[v]);
-        if (ue >= 1.f) fail_voxel(v);
+        if (ue >= 1.f) failing.push_back(v);
     }
+    // A few of the failed voxels (spread evenly over the wave) fly off as fragments, the rest vanish.
+    const size_t stride = std::max<size_t>(1, failing.size() / size_t(std::max(1, tuning_.fragmentsPerWave)));
+    for (size_t i = 0; i < failing.size(); ++i)
+        if (!(i % stride == 0 && spawn_fragment(failing[i]))) fail_voxel(failing[i]);
     stats_.stressMsTotal += ms_since(tsc);
 }
 

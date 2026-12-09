@@ -33,8 +33,8 @@ public:
     // Rotating debris pieces drawn on top of the grid (STATUS #11); replaces the previous list.
     // Pieces beyond kMaxDebris, or past the cell budget, are not drawn.
     void set_debris(const std::vector<DebrisPose>& debris);
-    static constexpr int kMaxDebris = 32;
-    static constexpr uint32_t kDebrisHeaderWords = 1024;     // count + per-piece headers (24 words each)
+    static constexpr int kMaxDebris = 256;
+    static constexpr uint32_t kDebrisHeaderWords = 6400;     // count + per-piece headers (24 words each)
     static constexpr uint32_t kDebrisCellWords = 1u << 21;   // cells of all pieces together
 
     // Window path. Returns false when the swapchain must be recreated.

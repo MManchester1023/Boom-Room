@@ -7,8 +7,11 @@
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_vulkan.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <random>
+#include <vector>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -288,6 +291,54 @@ int run_selftest(const char* outPath, bool validation) {
                         "\"upright_centroid_x\": %.4f, \"upright_centroid_y\": %.4f, \"rotated_centroid_x\": %.4f, \"rotated_centroid_y\": %.4f, "
                         "\"mask_diff_fraction\": %.4f, \"debris_pass\": %s},\n",
                      baseline, upFrac, roFrac, cuX, cuY, crX, crY, nEither ? double(nDiff) / double(nEither) : 0.0, pass ? "true" : "false");
+        renderer.set_debris({});
+    }
+
+    {
+        // Debris cost measurement: same intact-room frame with 0/32/128/256 synthetic pieces in
+        // front of the camera. Wall time around render_offscreen (submit + wait + readback) and the
+        // renderer's existing GPU timestamps.
+        Camera pcam;
+        pcam.pos[0] = 6.2f; pcam.pos[1] = 1.7f; pcam.pos[2] = 3.0f; pcam.yaw = 0.f; pcam.pitch = 0.15f;
+        UiState pui;
+        pui.mode = 0;
+        Renderer::View pv;
+        fill_view(pv, pcam, pui, 0.0, none);
+        renderer.set_voxels(snap.voxels);  // intact room (snapshot taken before any damage)
+        std::mt19937 rng(12345);
+        auto rnd = [&](float a, float b) { return a + (b - a) * (rng() / 4294967296.0f); };
+        std::vector<DebrisPose> all;
+        for (int i = 0; i < 256; ++i) {
+            DebrisPose dp;
+            dp.id = uint32_t(i + 1);
+            dp.dim[0] = 1 + int(rng() % 3); dp.dim[1] = 1 + int(rng() % 3); dp.dim[2] = 1 + int(rng() % 3);
+            dp.com[0] = dp.dim[0] * 0.5f; dp.com[1] = dp.dim[1] * 0.5f; dp.com[2] = dp.dim[2] * 0.5f;
+            // Inside the room volume ahead of the camera (voxel units; the camera is at x=62, z=30).
+            dp.pos[0] = rnd(30.f, 95.f); dp.pos[1] = rnd(6.f, 28.f); dp.pos[2] = rnd(45.f, 95.f);
+            float q[4] = {rnd(-1, 1), rnd(-1, 1), rnd(-1, 1), rnd(-1, 1)};
+            float ql = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) + 1e-6f;
+            for (int c = 0; c < 4; ++c) dp.quat[c] = q[c] / ql;
+            dp.cells = std::make_shared<const std::vector<uint32_t>>(size_t(dp.dim[0]) * dp.dim[1] * dp.dim[2], uint32_t(MAT_CONCRETE));
+            all.push_back(dp);
+        }
+        const uint32_t pw = 1280, ph = 720;
+        for (int n : {0, 32, 128, 256}) {
+            renderer.set_debris(std::vector<DebrisPose>(all.begin(), all.begin() + n));
+            std::vector<double> wall, gpu;
+            for (int i = 0; i < 5 + 40; ++i) {
+                const auto a = Clock::now();
+                renderer.render_offscreen(pv, pw, ph, px);
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - a).count();
+                if (i >= 5) { wall.push_back(ms); gpu.push_back(renderer.gpu_ms()); }
+            }
+            auto pct = [](std::vector<double> v, double p) {
+                std::sort(v.begin(), v.end());
+                return v[size_t(p * double(v.size() - 1) + 0.5)];
+            };
+            std::printf("debris_perf pieces %d: median %.3f ms per frame, p95 %.3f ms (wall, 1280x720 offscreen incl. readback); gpu median %.3f ms, p95 %.3f ms\n",
+                        n, pct(wall, 0.5), pct(wall, 0.95), pct(gpu, 0.5), pct(gpu, 0.95));
+            std::fflush(stdout);
+        }
         renderer.set_debris({});
     }
 

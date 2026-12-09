@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -58,7 +59,7 @@ public:
         // maxRigidCells local grid cells and maxRigidSamples contact points); anything bigger
         // falls straight down as before. false = nothing tumbles (guesses).
         bool rotatingDebris = true;
-        int maxRigidChunks = 32;
+        int maxRigidChunks = 256;  // was 32: at 32, 22 of 51 falling pieces in the room collapse fell straight (playtest round 3 #3); needs Renderer::kMaxDebris to match
         int maxRigidCells = 200000;
         int maxRigidSamples = 3000;
         // Local re-solve (STATUS #10): after a change, only the voxels within windowRadius of it
@@ -79,6 +80,13 @@ public:
         // failing (below gateNearUtil within gateRadius voxels). The mesh then still holds the old
         // voxels until the next real rebuild, forced after gateMaxSkips skips in a row. All values
         // are guesses; the stress field moved by up to 0.09 per skipped edit in the measurements.
+        // Fragments (playtest round 3 #2): a voxel that fails next to open air does not just vanish, it
+        // flies off as a one-voxel rigid piece (a few per wave, at most maxFragments alive, the rest
+        // of the failed voxels are still deleted). All values are guesses.
+        bool fragments = true;
+        int maxFragments = 150;
+        int fragmentsPerWave = 40;
+        float fragmentSpeed = 1.5f;  // m/s, outward
         bool gateEdits = true;
         float gateUtil = 0.05f;
         float gateNearUtil = 0.5f;
@@ -116,6 +124,7 @@ public:
         int weakLinkFails = 0;          // voxels failed by the weak-link pre-check
         double weakLinkMs = 0;          // time spent in it
         double lastFlowRatio = 1;       // carried / total weight at the last check
+        int fragmentsSpawned = 0;       // failed voxels that became flying fragments
         int gateSkips = 0;              // rebuilds skipped by the edit gate
         int skippedRebuilds = 0;        // rebuilds skipped because nothing in the mesh had changed
         int windowedRebuilds = 0;       // rebuilds that solved only a window around the change, since reset
@@ -188,6 +197,7 @@ private:
         M3 invIBody;
         double mass = 0, radius = 0, restTime = 0, age = 0;
         bool cellsDirty = true;
+        bool fragment = false;        // a failed voxel that flew off (counts against Tuning::maxFragments)
         std::shared_ptr<const std::vector<uint32_t>> shared;
     };
 
@@ -214,6 +224,7 @@ private:
     static float set_changed(const std::vector<int32_t>& a, const std::vector<int32_t>& b);
     void publish();
     void fail_voxel(size_t v);
+    bool spawn_fragment(size_t v);
 
     World world_;
     std::unique_ptr<GpuFem> gpu_;
@@ -228,6 +239,7 @@ private:
     bool topologyDirty_ = true, stiffnessDirty_ = false, stressChecked_ = false;
     bool trackLost_ = false;
     std::vector<uint8_t> lost_;
+    std::mt19937 fragRng_{12345u};
     bool shockPending_ = false;  // voxels failed since the last stress check
     // What the current mesh was built from, to find what changed (local re-solve).
     std::vector<uint8_t> prevGrounded_;
