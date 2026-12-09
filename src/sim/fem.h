@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "sim/world.h"
@@ -44,6 +45,10 @@ public:
     // meaningful; the caller decides when the window is a good enough approximation.
     void build(const World& w, const std::vector<uint8_t>& active, ThreadPool* pool = nullptr,
                const std::vector<uint8_t>* window = nullptr);
+    // Grid nodes held fixed in later builds besides the ground plane: per node of the
+    // (nx+1) x (ny+1) x (nz+1) corner lattice, nonzero = fixed. Empty = ground only. Used to
+    // solve a cut-off piece hanging from where it was attached (STATUS #27b).
+    void set_extra_fixed(std::vector<uint8_t> gridNodes) { extraFixed_ = std::move(gridNodes); }
     // True when the current mesh is a window (the stress of other voxels is not in it).
     bool windowed() const { return windowed_; }
     // Re-reads per-voxel damage (stiffness scale) without changing the mesh.
@@ -142,6 +147,7 @@ private:
     std::vector<float> uGrid_;                  // warm-start store, 3 per level-0 grid node
     std::vector<uint8_t> uValid_;               // uGrid_ holds a usable value for this grid node
     std::vector<uint8_t> frozenGrid_;           // windowed builds: grid node shared with the frozen structure
+    std::vector<uint8_t> extraFixed_;           // set_extra_fixed(): grid nodes held fixed
     std::vector<double> fGrid_;                 // scratch for the global load norm (kept all zero)
     std::vector<double> uBase_, fW_;            // windowed meshes: base displacement and weight load
     bool windowed_ = false;

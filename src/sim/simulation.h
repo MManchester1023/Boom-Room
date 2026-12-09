@@ -97,6 +97,16 @@ public:
         // STATUS #27b: a big piece that has just been cut off is stress-checked on its own and its
         // weak links fail before it falls (fields owned by that work; values are guesses).
         bool checkCutPieces = true;
+        // Only pieces of cutCheckMinVoxels..cutCheckMaxVoxels voxels are checked (bigger ones fall
+        // unchecked, to bound the cost); the piece's own solve runs on the CPU for at most
+        // cutCheckIterations iterations, to cutCheckTolerance, and fails nothing if unfinished.
+        // Measured: a compact 4033-voxel piece converged in 146 iterations (60 ms); the 8.3-8.9k
+        // voxel room roof did not converge in 200 (~170 ms per check, wasted), so the size cap
+        // leaves it out. All guesses.
+        int cutCheckMinVoxels = 200;
+        int cutCheckMaxVoxels = 4000;
+        int cutCheckIterations = 200;
+        double cutCheckTolerance = 1e-3;
         // A resting piece whose snapped voxels overlap something is moved to the nearest free spot
         // within this many voxels (STATUS #22); cells still blocked there are dropped. 0 = old
         // behaviour: moved straight up until free, which could put it on top of the roof.
@@ -159,6 +169,11 @@ public:
         int fragmentsSpawned = 0;
         int piecesCracked = 0, crackFailedVoxels = 0;  // #27a
         int cutPiecesChecked = 0, cutFailedVoxels = 0; // #27b
+        int piecesCutOff = 0;           // pieces cut off from the ground (split parts counted, fragments not)
+        int largestCutOff = 0;          // voxels of the biggest of them
+        double cutCheckMsTotal = 0, cutCheckMsMax = 0;  // time in check_cut_piece
+        int cutCheckIterMax = 0;        // most solver iterations one check used
+        int cutChecksUnconverged = 0;   // checks that hit cutCheckIterations unsolved (piece left whole)
         double debrisMsTotal = 0;       // rigid debris stepping (either thread)
         long long debrisTicks = 0;
         int maxLandLift = 0;            // most voxels a resting piece was moved up from where it stopped

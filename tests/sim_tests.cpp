@@ -741,6 +741,46 @@ void test_land_keeps_angle() {
     CHECK(on.maxLift <= 4);
 }
 
+// STATUS #27b: a big piece cut off from the structure is stress-checked on its own, hanging from
+// where it was attached, before it falls. Scene: a concrete slab A (12x4x8) held only by its end
+// face against a column, with a block B (10x12x8) hanging under it from a single voxel (the weak
+// link: B's weight is 1.5x what that voxel's tensile strength carries). The cut removes the column
+// layer touching A, so the whole piece (1345 voxels) is cut off at once. The first tick gets no
+// solve time, so the main solver never stress-checks the hanging block: the only check it gets is
+// the cut-piece one. Off: it falls as one piece. On: the link fails and A and B fall apart.
+void test_cut_piece_breaks() {
+    struct Run { int checked, unconverged, checkFailed, pieces, largest, iters; double ms; };
+    auto run = [](bool on) {
+        Simulation sim(24, 30, 10);
+        World& w = sim.world();
+        sim.tuning().tickBudgetMs = 0;  // mesh built, never solved or checked
+        sim.tuning().checkCutPieces = on;
+        w.fill(0, 0, 0, 3, 25, 7, MAT_CONCRETE);     // column
+        w.fill(4, 20, 0, 15, 23, 7, MAT_CONCRETE);   // slab A, against the column at x = 3
+        w.fill(10, 19, 3, 10, 19, 3, MAT_CONCRETE);  // the weak link
+        w.fill(6, 7, 0, 15, 18, 7, MAT_CONCRETE);    // block B, clear of the column and the ground
+        sim.structure_changed();
+        sim.step(1.0 / 30.0);
+        w.fill(3, 20, 0, 3, 23, 7, MAT_AIR);         // cut A loose from the column
+        sim.structure_changed();
+        sim.step(1.0 / 30.0);
+        const auto& s = sim.stats();
+        return Run{s.cutPiecesChecked, s.cutChecksUnconverged, s.cutFailedVoxels, s.piecesCutOff, s.largestCutOff,
+                   s.cutCheckIterMax, s.cutCheckMsMax};
+    };
+    const Run off = run(false), on = run(true);
+    for (const Run* r : {&off, &on})
+        std::printf("    check %s: checked %d (unconverged %d, %d iterations, %.1f ms), voxels failed by the check %d, "
+                    "pieces cut off %d, largest %d voxels\n",
+                    r == &on ? "on " : "off", r->checked, r->unconverged, r->iters, r->ms, r->checkFailed, r->pieces, r->largest);
+    CHECK(off.checked == 0 && off.checkFailed == 0);
+    CHECK(off.pieces == 1 && off.largest == 1345);
+    CHECK(on.checked == 1 && on.unconverged == 0);
+    CHECK(on.checkFailed > 0 && on.checkFailed <= 60);  // breaks at the weak link, does not crumble
+    CHECK(on.pieces >= 2);
+    CHECK(on.largest >= 900 && on.largest < 1345);      // block B comes away mostly whole
+}
+
 struct Test {
     const char* name;
     std::function<void()> fn;
@@ -768,6 +808,7 @@ int main() {
         {"16 edit gate skips only harmless edits", test_edit_gate},
         {"17 failed voxels fly off as fragments", test_fragments},
         {"18 landed rubble keeps its angle", test_land_keeps_angle},
+        {"20 cut-off piece breaks at weak links", test_cut_piece_breaks},
     };
     int failed = 0;
     for (const Test& t : tests) {

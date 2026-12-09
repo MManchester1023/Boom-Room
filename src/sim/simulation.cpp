@@ -93,10 +93,147 @@ void Simulation::crack_on_landing(Chunk& c, double impactEnergy) {
     (void)impactEnergy;
 }
 
-// STATUS #27b: stress-check a freshly cut-off piece on its own. Stub: not built yet.
+// STATUS #27b: stress-check a freshly cut-off piece on its own, before it falls. The piece is
+// loaded with its own weight and held at its last attachments: the faces it shares with voxels
+// that were in the solved structure and are gone now (failed or removed since the last mesh
+// build), as if hanging there at the moment it lets go. It is solved on its own (a separate CPU
+// solver on a grid the size of the piece, iteration-capped); every voxel with utilization >= 1
+// fails (a few fly off as fragments), and what is left is split into its face-connected parts:
+// the first stays in c, the others go to out. Pieces never held by the structure (no attachment
+// faces) and pieces outside cutCheckMinVoxels..cutCheckMaxVoxels are left alone.
 void Simulation::check_cut_piece(Chunk& c, std::vector<Chunk>& out) {
-    (void)c;
-    (void)out;
+    const size_t nv = c.voxels.size();
+    if (nv < size_t(std::max(1, tuning_.cutCheckMinVoxels)) || nv > size_t(tuning_.cutCheckMaxVoxels)) return;
+    if (prevGrounded_.size() != world_.count()) return;
+    const auto t0 = Clock::now();
+    int lo[3] = {1 << 30, 1 << 30, 1 << 30}, hi[3] = {-1, -1, -1};
+    for (size_t v : c.voxels) {
+        int p[3];
+        world_.coords(v, p[0], p[1], p[2]);
+        for (int a = 0; a < 3; ++a) { lo[a] = std::min(lo[a], p[a]); hi[a] = std::max(hi[a], p[a]); }
+    }
+    // The piece on its own grid, one empty voxel of margin all round (so no node sits on the
+    // local ground plane y = 0, which the solver holds fixed).
+    World local;
+    local.resize(hi[0] - lo[0] + 3, hi[1] - lo[1] + 3, hi[2] - lo[2] + 3);
+    const int gnx = local.nx + 1, gny = local.ny + 1, gnz = local.nz + 1;
+    std::vector<uint8_t> active(local.count(), 0), fixed(size_t(gnx) * gny * gnz, 0);
+    auto grid = [&](int x, int y, int z) { return size_t(x) + size_t(gnx) * (size_t(y) + size_t(gny) * size_t(z)); };
+    static const int nb[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    int faces = 0;
+    for (size_t v : c.voxels) {
+        int x, y, z;
+        world_.coords(v, x, y, z);
+        const int lx = x - lo[0] + 1, ly = y - lo[1] + 1, lz = z - lo[2] + 1;
+        const size_t l = local.index(lx, ly, lz);
+        local.mat[l] = world_.mat[v];
+        local.damage[l] = world_.damage[v];
+        active[l] = 1;
+        for (int k = 0; k < 6; ++k) {
+            const int a = x + nb[k][0], b = y + nb[k][1], cz = z + nb[k][2];
+            if (!world_.inside(a, b, cz)) continue;
+            const size_t u = world_.index(a, b, cz);
+            if (!prevGrounded_[u] || world_.mat[u] != MAT_AIR) continue;
+            // Attachment face: hold its four corners.
+            ++faces;
+            const int axis = k / 2, side = (k % 2 == 0) ? 1 : 0;
+            const int base[3] = {lx, ly, lz};
+            for (int q = 0; q < 4; ++q) {
+                int g[3];
+                const int a1 = (axis + 1) % 3, a2 = (axis + 2) % 3;
+                g[axis] = base[axis] + side;
+                g[a1] = base[a1] + (q & 1);
+                g[a2] = base[a2] + ((q >> 1) & 1);
+                fixed[grid(g[0], g[1], g[2])] = 1;
+            }
+        }
+    }
+    if (faces == 0) return;
+    std::vector<FemSolver::ElementStress> stress;
+    std::vector<int32_t> elemVoxel;
+    int iters = 0;
+    bool converged = false;
+    {
+        WorldUnlock unlocked(*this);  // the piece's solve reads only its own copy
+        FemSolver fem;
+        fem.set_extra_fixed(std::move(fixed));
+        fem.build(local, active, &pool_);
+        fem.restart(pool_);
+        iters = fem.iterate(std::max(1, tuning_.cutCheckIterations), tuning_.cutCheckTolerance, pool_);
+        converged = fem.converged();
+        if (converged) {
+            fem.compute_stress(local, stress, pool_);
+            elemVoxel.resize(stress.size());
+            for (size_t e = 0; e < stress.size(); ++e) elemVoxel[e] = fem.element_voxel(e);
+        }
+    }
+    // An unfinished solve says nothing reliable (a hanging piece converges slowly, and conjugate
+    // gradients' residual is not monotone on the way): such a piece falls unchanged.
+    std::vector<size_t> failing;
+    for (size_t e = 0; e < stress.size(); ++e) {
+        if (stress[e].utilization < 1.f) continue;
+        int x, y, z;
+        local.coords(size_t(elemVoxel[e]), x, y, z);
+        failing.push_back(world_.index(x - 1 + lo[0], y - 1 + lo[1], z - 1 + lo[2]));
+    }
+    ++stats_.cutPiecesChecked;
+    if (!converged) ++stats_.cutChecksUnconverged;
+    stats_.cutCheckIterMax = std::max(stats_.cutCheckIterMax, iters);
+    if (!failing.empty()) {
+        // Failing voxels of a loose piece shed no load onto the structure: no shock, no extra rebuild.
+        const bool shock = shockPending_, dirty = topologyDirty_;
+        const size_t stride = std::max<size_t>(1, failing.size() / size_t(std::max(1, tuning_.fragmentsPerWave)));
+        for (size_t i = 0; i < failing.size(); ++i) {
+            const size_t v = failing[i];
+            world_.chunk[v] = -1;
+            if (!(i % stride == 0 && spawn_fragment(v))) fail_voxel(v);
+        }
+        shockPending_ = shock;
+        topologyDirty_ = dirty;
+        stats_.cutFailedVoxels += int(failing.size());
+        // Split what is left into face-connected parts (BFS on the local grid).
+        std::vector<int32_t> part(local.count(), -1);
+        std::vector<std::vector<size_t>> parts;
+        for (size_t v : c.voxels) {
+            if (world_.mat[v] == MAT_AIR || world_.chunk[v] != c.id) continue;
+            int x, y, z;
+            world_.coords(v, x, y, z);
+            const size_t l0 = local.index(x - lo[0] + 1, y - lo[1] + 1, z - lo[2] + 1);
+            if (part[l0] >= 0) continue;
+            const int32_t id = int32_t(parts.size());
+            parts.emplace_back();
+            std::vector<size_t> stack{v};
+            part[l0] = id;
+            while (!stack.empty()) {
+                const size_t u = stack.back();
+                stack.pop_back();
+                parts.back().push_back(u);
+                int ux, uy, uz;
+                world_.coords(u, ux, uy, uz);
+                for (auto& d : nb) {
+                    const int a = ux + d[0], b = uy + d[1], cz = uz + d[2];
+                    if (!world_.inside(a, b, cz)) continue;
+                    const size_t w = world_.index(a, b, cz);
+                    if (world_.mat[w] == MAT_AIR || world_.chunk[w] != c.id) continue;
+                    const size_t lw = local.index(a - lo[0] + 1, b - lo[1] + 1, cz - lo[2] + 1);
+                    if (part[lw] >= 0) continue;
+                    part[lw] = id;
+                    stack.push_back(w);
+                }
+            }
+        }
+        c.voxels = parts.empty() ? std::vector<size_t>{} : std::move(parts[0]);
+        for (size_t k = 1; k < parts.size(); ++k) {
+            Chunk p;
+            p.id = nextChunkId_++;
+            p.voxels = std::move(parts[k]);
+            for (size_t u : p.voxels) world_.chunk[u] = p.id;
+            out.push_back(std::move(p));
+        }
+    }
+    const double ms = ms_since(t0);
+    stats_.cutCheckMsTotal += ms;
+    stats_.cutCheckMsMax = std::max(stats_.cutCheckMsMax, ms);
 }
 
 // Sim thread: damage from debris hits and pieces that came to rest go into the world.
@@ -954,8 +1091,15 @@ void Simulation::rebuild_topology() {
         }
         for (size_t u : c.voxels) world_.chunk[u] = c.id;
         if (trackLost_) for (size_t u : c.voxels) lost_[u] = 1;
-        make_rigid(c);
-        chunks_.push_back(std::move(c));
+        std::vector<Chunk> parts;
+        if (tuning_.checkCutPieces) check_cut_piece(c, parts);  // may fail voxels and split the piece
+        if (!c.voxels.empty()) parts.insert(parts.begin(), std::move(c));
+        for (Chunk& p : parts) {
+            ++stats_.piecesCutOff;
+            stats_.largestCutOff = std::max(stats_.largestCutOff, int(p.voxels.size()));
+            make_rigid(p);
+            chunks_.push_back(std::move(p));
+        }
         voxelsChanged_ = true;
     }
     stats_.solidVoxels = solid;
