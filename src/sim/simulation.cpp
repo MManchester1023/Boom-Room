@@ -82,7 +82,7 @@ void Simulation::thread_main() {
         bool idle;
         {
             std::lock_guard lk(editMu_);
-            idle = edits_.empty() && failQueue_.empty() && chunks_.empty() && !topologyDirty_ && !stiffnessDirty_ && stressChecked_ &&
+            idle = edits_.empty() && !hitDamagePending_ && failQueue_.empty() && chunks_.empty() && !topologyDirty_ && !stiffnessDirty_ && stressChecked_ &&
                    pendingLanded_ == 0;
         }
         if (idle) std::this_thread::sleep_for(std::chrono::milliseconds(4));
@@ -115,6 +115,11 @@ void Simulation::step(double dt) {
     update_chunks(dt);
     stats_.chunksMsTotal += ms_since(tc);
     // Small landed pieces wait for a batch, a forced rebuild, or the end of the collapse.
+    // Deferred hit damage goes in once the running solve has been checked (or nothing is solving).
+    if (hitDamagePending_ && stressChecked_) {
+        hitDamagePending_ = false;
+        stiffnessDirty_ = true;
+    }
     if (pendingLanded_ > 0 && (chunks_.empty() || pendingLanded_ >= tuning_.debrisBatchVoxels)) topologyDirty_ = true;
     if (topologyDirty_) rebuild_topology();
     else if (stiffnessDirty_ && fem_.windowed()) rebuild_topology();  // the mesh is only a window
@@ -178,6 +183,7 @@ void Simulation::step(double dt) {
 }
 
 int Simulation::solve(int maxIters) {
+    if (hitDamagePending_) { hitDamagePending_ = false; stiffnessDirty_ = true; }
     if (topologyDirty_) rebuild_topology();
     if (stiffnessDirty_ && fem_.windowed()) rebuild_topology();
     else if (stiffnessDirty_) {
@@ -334,6 +340,7 @@ void Simulation::hit_voxel(size_t v, double energyShare) {
     world_.damage[v] = std::min(1.f, world_.damage[v] + add);
     voxelsChanged_ = true;
     if (world_.damage[v] >= 0.999f) fail_voxel(v);
+    else if (tuning_.deferHitDamage) hitDamagePending_ = true;
     else stiffnessDirty_ = true;
 }
 
@@ -744,6 +751,7 @@ void Simulation::rebuild_topology() {
     const auto tb = Clock::now();
     topologyDirty_ = false;
     stiffnessDirty_ = false;
+    hitDamagePending_ = false;  // the build reads the current damage
     pendingLanded_ = 0;
     const size_t n = world_.count();
     // Grounded = face-connected through static solid voxels to the bottom layer.

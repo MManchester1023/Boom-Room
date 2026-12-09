@@ -86,6 +86,9 @@ public:
         // Spread (STATUS #14): the voxels of one failure wave are released over spreadSeconds of sim
         // time, most overloaded first, instead of all in one tick; the re-solve waits for the last one.
         // 0 = old behaviour. Guess.
+        // Debris hits that only add damage wait until the running solve has been checked, instead of
+        // restarting it (each restart pushed the next failure check back; 164-312 per room collapse).
+        bool deferHitDamage = true;
         double spreadSeconds = 0;  // OFF by default: 0.12 s costs 3x iterations and a 2.4x longer collapse in test 14 (see changelog); try 0.12 to see the ripple
         // Runaway mode (STATUS #13): while the last failure wave had at least runawayWave voxels the
         // structure is plainly collapsing, so the next solve stops after runawayIterations (instead of
@@ -245,6 +248,7 @@ private:
                    ? std::min(tuning_.maxSolveIterations, tuning_.runawayIterations) : tuning_.maxSolveIterations;
     }
     size_t lastWave_ = 0;
+    bool hitDamagePending_ = false;
     std::vector<size_t> failQueue_;
     size_t failHead_ = 0, failStride_ = 1, failTotal_ = 0;
 
