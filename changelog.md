@@ -3,6 +3,8 @@
 Newest first. ✔ #N marks a finished STATUS item.
 
 ## 2026-12-09
+- Playtest round 7 logged (settle before turning static, unsupported corners first, falling pieces break from damage) -> STATUS #30, #24 (updated), #31 (replaces #29). Nothing built.
+
 - ✔ #28 (round 6 #1, Mat chose (a)): big pieces fall with physics. Measured first: in the room collapse every straight-falling piece (8 and 11 per run, up to 8,874 voxels: the roof) was sent straight by the 3,000 contact-corner cap, never by the cell or piece caps. Now (`subsampleContacts`, on) such a piece keeps about 3,000 of its corners, picked by a hash of their position (even over the surface, the same every run), and is a rigid body that tilts, slides and tumbles. Room collapse, deterministic: no piece falls straight any more (largest rigid 8,874 voxels), debris stepping ~0.2 ms per 60 Hz tick; real time with threads, 3 runs: collapse 2.2-3.5 s (3.1-3.4 before), debris pose gaps max 27-34 ms. Side effect: the rigid roof breaks up less on landing (largest landed piece 8,535 vs 5,151) and the deterministic run takes longer to settle (rest step 212 vs 123); logged as STATUS #29. New stats `straightByCount/Cells/Samples`, `largestStraight`, `largestRigid`, `subsampledPieces`. 20/20 pass. Not seen by eye.
 
 - Playtest round 6 logged (big pieces pop down instead of falling with physics) -> STATUS #28. Nothing built.
