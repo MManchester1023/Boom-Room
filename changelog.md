@@ -3,6 +3,7 @@
 Newest first. ✔ #N marks a finished STATUS item.
 
 ## 2026-12-08
+- ✔ #16 Upside-down view fixed: `Camera::basis` now uses `up = fwd x right` (the old `right x fwd` pointed down, so the picture was mirrored top to bottom). Checked by script: up.y = cos(pitch) > 0 and perpendicular to fwd and right over 16 yaw/pitch combinations; mouse picking uses the same basis so it follows; 8 sim tests and `--selftest` pass. Not looked at in the window (no screenshots): Mat to confirm the floor is at the bottom, pieces fall down, and pitch and picking feel right. Playtest round 2 #1c closed pending that look.
 - Mat found the "falling upward" cause: the view is upside down. Read from the code, `Camera::basis` builds `up` pointing down; logged as playtest round 2 #1c and STATUS #16, fix not built (waiting on a go-ahead). Machine rebuilt after a Windows reinstall (git, MSYS2 gcc/cmake/ninja/python; build and 8 sim tests pass); `~/.claude/guard.py` hook rewritten (no project code changed).
 - ✔ #15 Closed: Mat chose to leave the floor failures as they are (the model's result, not a bug). Playtest round 2 #1 closed.
 - Lab panel, Load paths: new "Solver:" line shows GPU (device name) or CPU, with the reason when the CPU is used (no suitable GPU, `BOOM_CPU_SOLVE`, or the mesh is over the GPU limits).

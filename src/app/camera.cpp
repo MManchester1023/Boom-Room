@@ -7,10 +7,10 @@ void Camera::basis(float fwd[3], float right[3], float up[3]) const {
     const float cp = std::cos(pitch), sp = std::sin(pitch), cy = std::cos(yaw), sy = std::sin(yaw);
     fwd[0] = sy * cp; fwd[1] = sp; fwd[2] = cy * cp;
     right[0] = cy; right[1] = 0; right[2] = -sy;
-    // up = right x fwd
-    up[0] = right[1] * fwd[2] - right[2] * fwd[1];
-    up[1] = right[2] * fwd[0] - right[0] * fwd[2];
-    up[2] = right[0] * fwd[1] - right[1] * fwd[0];
+    // up = fwd x right (the world axes here are left-handed, so this points up; right x fwd pointed down)
+    up[0] = fwd[1] * right[2] - fwd[2] * right[1];
+    up[1] = fwd[2] * right[0] - fwd[0] * right[2];
+    up[2] = fwd[0] * right[1] - fwd[1] * right[0];
 }
 
 void Camera::move(float f, float r, float u) {
