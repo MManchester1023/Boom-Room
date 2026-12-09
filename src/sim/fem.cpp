@@ -154,6 +154,7 @@ void FemSolver::finish_level(Level& L, bool level0) {
     for (size_t n = 0; n < nn; ++n) {
         L.fixed[n] = ((size_t(L.nodeGrid[n]) / L.gnx) % L.gny) == 0;
         if (level0 && windowed_ && frozenGrid_[size_t(L.nodeGrid[n])]) L.fixed[n] = 1;
+        if (level0 && !extraFixed_.empty() && extraFixed_[size_t(L.nodeGrid[n])]) L.fixed[n] = 1;
     }
     L.elemScale.assign(L.elemNodes.size(), 0);
     L.x.assign(nn * 3, 0);
@@ -335,6 +336,19 @@ void FemSolver::build_coarse(size_t fi) {
                 if (fx >= F.gnx || fy >= F.gny || fz >= F.gnz) continue;
                 const int32_t fn = F.nodeOfGrid[F.grid_node(fx, fy, fz)];
                 if (fn >= 0 && F.fixed[size_t(fn)]) C.fixed[n] = 1;
+            }
+        } else if (!extraFixed_.empty()) {
+            // Extra fixed nodes (a piece held at a few faces): a coarse node is fixed when any fine
+            // node next to it is, so no free coarse node interpolates onto a fixed fine one.
+            for (size_t n = 0; n < C.nodeGrid.size(); ++n) {
+                const size_t g = size_t(C.nodeGrid[n]);
+                const int gx = int(g % size_t(C.gnx)), gy = int((g / size_t(C.gnx)) % size_t(C.gny)), gz = int(g / (size_t(C.gnx) * size_t(C.gny)));
+                for (int k = 0; k < 27 && !C.fixed[n]; ++k) {
+                    const int fx = 2 * gx + k % 3 - 1, fy = 2 * gy + (k / 3) % 3 - 1, fz = 2 * gz + k / 9 - 1;
+                    if (fx < 0 || fy < 0 || fz < 0 || fx >= F.gnx || fy >= F.gny || fz >= F.gnz) continue;
+                    const int32_t fn = F.nodeOfGrid[F.grid_node(fx, fy, fz)];
+                    if (fn >= 0 && F.fixed[size_t(fn)]) C.fixed[n] = 1;
+                }
             }
         }
         // Children of each coarse element, for the Galerkin product.
