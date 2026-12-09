@@ -492,7 +492,21 @@ void Simulation::apply_debris_events() {
     for (size_t ci = 0; ci < chunks_.size();) {
         Chunk& c = chunks_[ci];
         if (!c.landed) { ++ci; continue; }
+        if (c.restReason) {
+            stats_.restTouchMax = std::max(stats_.restTouchMax, c.restTouch);
+            stats_.restTouchSum += c.restTouch;
+        }
+        if (c.restReason == 1) ++stats_.restedStill;
+        else if (c.restReason >= 2) {
+            ++(c.restReason == 2 ? stats_.restedTouchLimit : stats_.restedAge);
+            stats_.restCapVMax = std::max(stats_.restCapVMax, c.restV);
+            stats_.restCapWMax = std::max(stats_.restCapWMax, c.restW);
+            stats_.restCapVSum += c.restV;
+            stats_.restCapWSum += c.restW;
+            if (!c.restSupported) ++stats_.restCapUnsupported;
+        }
         land_rigid(c);
+        if (c.restReason >= 2) stats_.restCapLargest = std::max(stats_.restCapLargest, int(c.voxels.size()));
         if (c.voxels.size() >= 2) {
             ++stats_.landedPieces;
             stats_.largestLanded = std::max(stats_.largestLanded, int(c.voxels.size()));
@@ -1137,11 +1151,99 @@ bool Simulation::advance_rigid(Chunk& c, double dt) {
         c.crackEnergy = 0;
         crack_on_landing(c, e);
     }
-    if (touching) c.w = c.w * std::exp(-(length(c.v) < 0.5 ? 8.0 : 1.5) * dt);  // rolling friction: lets tumbles die out
-    const bool slow = length(c.v) < 0.25 && length(c.w) < 0.8;
-    c.restTime = (touching && slow) ? c.restTime + dt : 0.0;
     c.touchTime = touching ? c.touchTime + dt : 0.0;
-    if (c.restTime >= 0.2 || c.age > 10.0 || c.touchTime >= tuning_.maxRollSeconds) return true;  // the sim thread writes it into the grid (apply_debris_events)
+    if (tuning_.settleBeforeRest) {
+        // #30: rolling friction only on a piece standing on its contacts; one tipping over an edge
+        // or sliding off a ledge keeps the light damping and finishes its move.
+        const bool slowish = touching && length(c.v) < 0.5;
+        const bool supported = slowish && rigid_supported(c);
+        if (touching) c.w = c.w * std::exp(-(supported ? tuning_.settleRollDamping : 1.5) * dt);
+        // Still = moved less than settleSpeed / settleSpin on average since the spell began. The
+        // contact solver keeps a standing piece rocking in place at up to ~1.6 rad/s (measured), so
+        // the speed of one step says little; the net move over the spell does.
+        if (!supported) {
+            c.restTime = 0.0;
+        } else {
+            if (c.restTime == 0.0) { c.settlePos = c.pos; c.settleQ = c.q; }
+            const Q a = c.settleQ, d = c.q * Q{a.w, -a.x, -a.y, -a.z};
+            const double turned = 2.0 * std::acos(std::min(1.0, std::fabs(d.w)));
+            const double span = tuning_.settleSeconds;
+            if (length(c.pos - c.settlePos) > tuning_.settleSpeed * span || turned > tuning_.settleSpin * span)
+                c.restTime = 0.0;  // still moving: a new spell starts next step from here
+            else
+                c.restTime += dt;
+        }
+        c.restReason = c.restTime >= tuning_.settleSeconds ? 1 : c.touchTime >= tuning_.settleMaxTouch ? 2 : c.age > 10.0 ? 3 : 0;
+    } else {
+        if (touching) c.w = c.w * std::exp(-(length(c.v) < 0.5 ? 8.0 : 1.5) * dt);  // rolling friction: lets tumbles die out
+        const bool slow = length(c.v) < 0.25 && length(c.w) < 0.8;
+        c.restTime = (touching && slow) ? c.restTime + dt : 0.0;
+        c.restReason = c.restTime >= 0.2 ? 1 : c.touchTime >= tuning_.maxRollSeconds ? 2 : c.age > 10.0 ? 3 : 0;
+    }
+    if (c.restReason) {  // the sim thread writes it into the grid (apply_debris_events)
+        c.restV = length(c.v);
+        c.restW = length(c.w);
+        c.restTouch = c.touchTime;
+        c.restSupported = c.restReason == 1 || rigid_supported(c);
+        return true;
+    }
+    return false;
+}
+
+bool Simulation::rigid_supported(const Chunk& c) const {
+    const double h = kVoxelSize, tol = 0.1 * h;
+    const M3 R = to_matrix(c.q);
+    using P2 = std::pair<double, double>;  // (x, z)
+    static thread_local std::vector<P2> pts;
+    pts.clear();
+    for (const Sample& s : c.samples) {
+        const V3 p = c.pos + R * (V3{s.cx * h, s.cy * h, s.cz * h} - c.com);
+        const double pc[3] = {p.x, p.y, p.z};
+        int lo[3], hi[3];
+        for (int a = 0; a < 3; ++a) {
+            lo[a] = int(std::floor((pc[a] - tol) / h));
+            hi[a] = int(std::floor((pc[a] + tol) / h));
+        }
+        bool touch = false;
+        for (int z = lo[2]; z <= hi[2] && !touch; ++z)
+            for (int y = lo[1]; y <= hi[1] && !touch; ++y)
+                for (int x = lo[0]; x <= hi[0] && !touch; ++x) touch = rigid_solid(x, y, z);
+        if (touch) pts.push_back({p.x, p.z});
+    }
+    if (pts.empty()) return false;
+    // Horizontal convex hull (monotone chain), then: is the centre of mass inside it (or within
+    // eps of it, so a piece standing on one edge or point exactly above its centre counts)?
+    std::sort(pts.begin(), pts.end());
+    pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+    auto crossz = [](const P2& o, const P2& a, const P2& b) {
+        return (a.first - o.first) * (b.second - o.second) - (a.second - o.second) * (b.first - o.first);
+    };
+    std::vector<P2> hull(2 * pts.size());
+    size_t k = 0;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        while (k >= 2 && crossz(hull[k - 2], hull[k - 1], pts[i]) <= 0) --k;
+        hull[k++] = pts[i];
+    }
+    for (size_t i = pts.size() - 1, t = k + 1; i-- > 0;) {
+        while (k >= t && crossz(hull[k - 2], hull[k - 1], pts[i]) <= 0) --k;
+        hull[k++] = pts[i];
+    }
+    if (k > 1) --k;  // last point repeats the first
+    hull.resize(k);
+    const P2 g{c.pos.x, c.pos.z};
+    const double eps = 0.02 * h;
+    auto segDist = [](const P2& a, const P2& b, const P2& p) {
+        const double dx = b.first - a.first, dz = b.second - a.second, l2 = dx * dx + dz * dz;
+        const double t = l2 > 0 ? std::clamp(((p.first - a.first) * dx + (p.second - a.second) * dz) / l2, 0.0, 1.0) : 0.0;
+        const double ex = a.first + t * dx - p.first, ez = a.second + t * dz - p.second;
+        return std::sqrt(ex * ex + ez * ez);
+    };
+    if (k < 3) return segDist(hull[0], hull[k - 1], g) <= eps;
+    bool inside = true;
+    for (size_t i = 0; i < k && inside; ++i) inside = crossz(hull[i], hull[(i + 1) % k], g) >= 0;
+    if (inside) return true;
+    for (size_t i = 0; i < k; ++i)
+        if (segDist(hull[i], hull[(i + 1) % k], g) <= eps) return true;
     return false;
 }
 
