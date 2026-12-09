@@ -4,6 +4,7 @@ Open items, most important first. Numbers are stable IDs, not ranks. Finished it
 
 | # | Item | Needs from owner |
 |---|---|---|
+| 16 | View is upside down (Mat's find, why things "fall upward"): `Camera::basis` has `up = right x fwd`, which points down. One-sign fix proposed, not built (playtest round 2 #1c). | Go-ahead |
 | 9 | Look over M1 in the app (`build/boomroom.exe`): cracks, art look, lab overlay views, controls, collapse feel. Only checked by scripts so far. | Playtest |
 | 14 | If the room still holds up too well after B + D: weak joints (A) or slenderness (C), from playtest round 1. | Re-test, then pick |
 | 10 | Load-path solver still over budget. After three passes (2026-12-08): re-solves stop once the failing set is settled, and the CG solve runs on the GPU (~2.5–3x the CPU under load, ~1.5 ms GPU time per iteration), but big cascades still take 300–400 iterations (~0.5–1 s), and every landing debris piece triggers a re-solve; target 1.5 ms per frame (§13.2). Windowed local re-solves were tried and did not help. Next: rebuilding and uploading the levels after each wave now costs ~80 ms (CPU build + upload), so update the multigrid levels in place; then the coarsest-level solve (~40% of GPU time). | — |

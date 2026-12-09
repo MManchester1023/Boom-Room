@@ -3,6 +3,7 @@
 Newest first. ✔ #N marks a finished STATUS item.
 
 ## 2026-12-08
+- Mat found the "falling upward" cause: the view is upside down. Read from the code, `Camera::basis` builds `up` pointing down; logged as playtest round 2 #1c and STATUS #16, fix not built (waiting on a go-ahead). Machine rebuilt after a Windows reinstall (git, MSYS2 gcc/cmake/ninja/python; build and 8 sim tests pass); `~/.claude/guard.py` hook rewritten (no project code changed).
 - ✔ #15 Closed: Mat chose to leave the floor failures as they are (the model's result, not a bug). Playtest round 2 #1 closed.
 - Lab panel, Load paths: new "Solver:" line shows GPU (device name) or CPU, with the reason when the CPU is used (no suitable GPU, `BOOM_CPU_SOLVE`, or the mesh is over the GPU limits).
 - #15 probed: not a GPU bug. The floor failures happen on the CPU too (with or without the budget) and are what the model computes: landed debris joins the structure and overloads the floor slab. No upward motion found in the sim. Cold start for bad warm starts tried and dropped (no change). Options logged in playtest round 2 #1b; waiting on Mat.
