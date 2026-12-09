@@ -446,7 +446,7 @@ void test_room_collapse_outcome() {
     constexpr double kMaxRest = 450;       // absolute cap on the rest step
     constexpr double kMaxRunSpread = 0.30; // the two runs' failed counts may differ by this much
 
-    struct Out { int failed, rest, falling; size_t solid, floor; long long iterations; };
+    struct Out { int failed, rest, falling; size_t solid, floor; long long iterations; int lift; };
     auto run = [](bool rotating) {
         Simulation sim(128, 48, 128);
         sim.tuning().tickBudgetMs = 1e9;  // every tick solves fully: no dependence on wall-clock speed
@@ -475,6 +475,7 @@ void test_room_collapse_outcome() {
         o.falling = sim.stats().fallingChunks;
         o.rest = rest;
         o.iterations = sim.stats().totalIterations;
+        o.lift = sim.stats().maxLandLift;
         const World& w = sim.world();
         o.solid = solid_count(w);
         for (int y = 0; y <= 1; ++y)
@@ -484,11 +485,12 @@ void test_room_collapse_outcome() {
     };
     const Out on = run(true), off = run(false);
     for (const Out* o : {&on, &off})
-        std::printf("    rotating %d: failed %d, solid %zu, floor %zu, falling %d, rest step %d, iterations %lld\n",
-                    int(o == &on), o->failed, o->solid, o->floor, o->falling, o->rest, o->iterations);
+        std::printf("    rotating %d: failed %d, solid %zu, floor %zu, falling %d, rest step %d, iterations %lld, max landing lift %d\n",
+                    int(o == &on), o->failed, o->solid, o->floor, o->falling, o->rest, o->iterations, o->lift);
     auto within = [&](double v, double expect, double tol) { return std::fabs(v - expect) <= tol * expect; };
     for (const Out* o : {&on, &off}) {
         CHECK(o->falling == 0);
+        CHECK(o->lift <= 4);  // STATUS #22: no piece is lifted onto the roof when it comes to rest (was up to 24)
         CHECK(within(o->failed, kExpectFailed, kTol));
         CHECK(within(double(o->solid), kExpectSolid, kTol));
         CHECK(within(double(o->floor), kExpectFloor, kTol));

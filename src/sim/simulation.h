@@ -89,6 +89,10 @@ public:
         // Debris hits that only add damage wait until the running solve has been checked, instead of
         // restarting it (each restart pushed the next failure check back; 164-312 per room collapse).
         bool deferHitDamage = true;
+        // A resting piece whose snapped voxels overlap something is moved to the nearest free spot
+        // within this many voxels (STATUS #22); cells still blocked there are dropped. 0 = old
+        // behaviour: moved straight up until free, which could put it on top of the roof.
+        int landSearchRadius = 4;
         double spreadSeconds = 0;  // OFF by default: 0.12 s costs 3x iterations and a 2.4x longer collapse in test 14 (see changelog); try 0.12 to see the ripple
         // Runaway mode (STATUS #13): while the last failure wave had at least runawayWave voxels the
         // structure is plainly collapsing, so the next solve stops after runawayIterations (instead of
@@ -141,7 +145,10 @@ public:
         int weakLinkFails = 0;          // voxels failed by the weak-link pre-check
         double weakLinkMs = 0;          // time spent in it
         double lastFlowRatio = 1;       // carried / total weight at the last check
-        int fragmentsSpawned = 0;       // failed voxels that became flying fragments
+        int fragmentsSpawned = 0;
+        int maxLandLift = 0;            // most voxels a resting piece was moved up from where it stopped
+        int bigLandLifts = 0;           // landings moved up more than 4 voxels
+        int landVoxelsDropped = 0;      // voxels of landing pieces with no free cell nearby       // failed voxels that became flying fragments
         int gateSkips = 0;              // rebuilds skipped by the edit gate
         int skippedRebuilds = 0;        // rebuilds skipped because nothing in the mesh had changed
         int windowedRebuilds = 0;       // rebuilds that solved only a window around the change, since reset

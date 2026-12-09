@@ -4,7 +4,6 @@ Open items, most important first. Numbers are stable IDs, not ranks. Finished it
 
 | # | Item | Needs from owner |
 |---|---|---|
-| 22 | Rubble teleports on top of the roof (round 4 #1): `land_rigid` moves a piece straight up until its snapped cells are free. Bug. Not fixed. | OK to fix? |
 | 23 | Rubble changes shape when it lands (round 4 #2): snapped to the nearest axis-aligned orientation. Fix (a) write back at the real pose, or (b) keep landed pieces rigid (#20). | (a) or (b)? |
 | 24 | Unsupported parts should fall first (round 4 #3): overhangs still joined sideways wait for the stress solve; each wave fails voxels everywhere at once. Proposal: release voxels with nothing below first. | Which part went in the wrong order? |
 | 25 | A rigid piece can stay "falling" for seconds without resting (round 4 #4, from the stats log). Small. | — |

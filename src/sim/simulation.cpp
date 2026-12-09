@@ -2,6 +2,7 @@
 #include "sim/loadpath.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <deque>
@@ -663,7 +664,34 @@ void Simulation::land_rigid(Chunk& c) {
         return false;
     };
     dy = std::max(0, -lo[1]);
-    while (dy < world_.ny && overlaps(dx, dy, dz)) ++dy;
+    const int dy0 = dy;
+    std::vector<uint8_t> keep(out.size(), 1);
+    if (tuning_.landSearchRadius <= 0) {
+        while (dy < world_.ny && overlaps(dx, dy, dz)) ++dy;
+    } else if (overlaps(dx, dy, dz)) {
+        // Nearest free offset (by distance, then lower first), within landSearchRadius; big
+        // pieces search a smaller box to bound the cost.
+        const int R = out.size() > 20000 ? std::min(2, tuning_.landSearchRadius) : tuning_.landSearchRadius;
+        std::vector<std::array<int, 4>> offs;
+        for (int oz = -R; oz <= R; ++oz)
+            for (int oy = -R; oy <= R; ++oy)
+                for (int ox = -R; ox <= R; ++ox) offs.push_back({ox * ox + oy * oy + oz * oz, oy, ox, oz});
+        std::sort(offs.begin(), offs.end());
+        bool found = false;
+        for (const auto& o : offs) {
+            if (lo[1] + dy + o[1] < 0) continue;
+            if (!overlaps(dx + o[2], dy + o[1], dz + o[3])) {
+                dx += o[2]; dy += o[1]; dz += o[3];
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            // Nowhere free nearby: stay put and drop the blocked cells rather than teleport.
+            for (size_t i = 0; i < out.size(); ++i)
+                if (rigid_solid(out[i].x + dx, out[i].y + dy, out[i].z + dz)) { keep[i] = 0; ++stats_.landVoxelsDropped; }
+        }
+    }
     // Lower onto whatever is underneath.
     for (;;) {
         bool supported = false;
@@ -672,7 +700,11 @@ void Simulation::land_rigid(Chunk& c) {
         if (supported || dy <= -lo[1]) break;
         --dy;
     }
-    for (const Cell& k : out) {
+    stats_.maxLandLift = std::max(stats_.maxLandLift, dy - dy0);
+    if (dy - dy0 > 4) ++stats_.bigLandLifts;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (!keep[i]) continue;
+        const Cell& k = out[i];
         const int x = k.x + dx, y = k.y + dy, z = k.z + dz;
         if (!world_.inside(x, y, z)) continue;
         const size_t v = world_.index(x, y, z);
