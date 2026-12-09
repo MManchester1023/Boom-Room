@@ -184,6 +184,7 @@ FemSolver::ElementStress Simulation::stress_at(int x, int y, int z) const {
 }
 
 void Simulation::fail_voxel(size_t v) {
+    if (trackLost_) lost_[v] = 1;
     world_.mat[v] = MAT_AIR;
     world_.damage[v] = 0;
     world_.chunk[v] = -1;
@@ -723,6 +724,7 @@ void Simulation::rebuild_topology() {
             visit(seen, u, [&](size_t w) { stack.push_back(w); });
         }
         for (size_t u : c.voxels) world_.chunk[u] = c.id;
+        if (trackLost_) for (size_t u : c.voxels) lost_[u] = 1;
         make_rigid(c);
         chunks_.push_back(std::move(c));
         voxelsChanged_ = true;

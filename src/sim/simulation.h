@@ -150,6 +150,10 @@ public:
     const std::string& gpu_name() const { return gpu_ ? gpu_->device_name() : gpuNote_; }
     bool has_gpu() const { return gpu_ != nullptr; }
     Tuning& tuning() { return tuning_; }
+    // Research tool (cascade predictor study): remembers every voxel that failed or was cut off
+    // from the ground since track_lost(true), by voxel index. Off by default; no cost then.
+    void track_lost(bool on) { trackLost_ = on; lost_.assign(on ? world_.count() : 0, 0); }
+    const std::vector<uint8_t>& lost() const { return lost_; }
 
 private:
     // A piece cut off from the ground. Small ones are rigid bodies that tumble (their voxels are
@@ -211,6 +215,8 @@ private:
     std::vector<Chunk> chunks_;
     int32_t nextChunkId_ = 0;
     bool topologyDirty_ = true, stiffnessDirty_ = false, stressChecked_ = false;
+    bool trackLost_ = false;
+    std::vector<uint8_t> lost_;
     bool shockPending_ = false;  // voxels failed since the last stress check
     // What the current mesh was built from, to find what changed (local re-solve).
     std::vector<uint8_t> prevGrounded_;
