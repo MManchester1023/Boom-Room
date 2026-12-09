@@ -89,6 +89,9 @@ public:
         // Debris hits that only add damage wait until the running solve has been checked, instead of
         // restarting it (each restart pushed the next failure check back; 164-312 per room collapse).
         bool deferHitDamage = true;
+        // Rigid debris runs on its own thread at a fixed 60 Hz (STATUS #26b), so pieces keep moving
+        // smoothly while the solver or a topology rebuild holds the sim thread. Only with start().
+        bool debrisThread = true;
         // A resting piece whose snapped voxels overlap something is moved to the nearest free spot
         // within this many voxels (STATUS #22); cells still blocked there are dropped. 0 = old
         // behaviour: moved straight up until free, which could put it on top of the roof.
@@ -149,6 +152,8 @@ public:
         double weakLinkMs = 0;          // time spent in it
         double lastFlowRatio = 1;       // carried / total weight at the last check
         int fragmentsSpawned = 0;
+        double debrisMsTotal = 0;       // rigid debris stepping (either thread)
+        long long debrisTicks = 0;
         int maxLandLift = 0;            // most voxels a resting piece was moved up from where it stopped
         int bigLandLifts = 0;           // landings moved up more than 4 voxels
         int landVoxelsDropped = 0;
@@ -167,6 +172,7 @@ public:
         std::vector<float> s1, s3, util;  // stress readouts per voxel (Pa, Pa, -)
         Stats stats;
         std::vector<DebrisPose> debris;  // rotating pieces, outside the voxel image
+        double debrisTime = 0;           // steady_clock time (s since epoch) the debris poses were taken
     };
     static constexpr uint32_t kFlagFalling = 1;
 
@@ -225,7 +231,8 @@ private:
         M3 invIBody;
         double mass = 0, radius = 0, restTime = 0, age = 0;
         bool cellsDirty = true;
-        bool fragment = false;        // a failed voxel that flew off (counts against Tuning::maxFragments)
+        bool fragment = false;
+        bool landed = false;          // came to rest; waits for the sim thread to write it into the grid        // a failed voxel that flew off (counts against Tuning::maxFragments)
         std::shared_ptr<const std::vector<uint32_t>> shared;
     };
 
@@ -254,6 +261,30 @@ private:
     void fail_voxel(size_t v);
     bool spawn_fragment(size_t v);
     void release_failures(double dt);
+    // Debris (STATUS #26b). worldMu_ guards chunks_, the hit queue and every write to world_ while
+    // the debris thread runs; the debris thread only reads world_.
+    void debris_main();
+    void debris_tick(double dt);        // worldMu_ held
+    void apply_debris_events();         // sim thread, worldMu_ held: hits and landings
+    void publish_debris();              // worldMu_ held
+    struct WorldUnlock {                // lets go of worldMu_ for a long read-only phase
+        Simulation& s;
+        bool was;
+        explicit WorldUnlock(Simulation& sim) : s(sim), was(sim.worldLocked_) {
+            if (was) { s.worldLocked_ = false; s.worldMu_.unlock(); }
+        }
+        ~WorldUnlock() {
+            if (was) { s.worldMu_.lock(); s.worldLocked_ = true; }
+        }
+    };
+    std::mutex worldMu_;
+    bool worldLocked_ = false;
+    std::thread debrisThread_;
+    std::atomic<bool> debrisRunning_{false};
+    std::vector<std::pair<size_t, double>> hitQueue_;
+    int debrisFailed_ = 0;
+    double debrisMs_ = 0;
+    long long debrisTicks_ = 0;
     int iteration_cap() const {
         return (tuning_.runawayWave > 0 && lastWave_ >= size_t(tuning_.runawayWave))
                    ? std::min(tuning_.maxSolveIterations, tuning_.runawayIterations) : tuning_.maxSolveIterations;

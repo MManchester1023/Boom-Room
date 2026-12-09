@@ -4,7 +4,6 @@ Open items, most important first. Numbers are stable IDs, not ranks. Finished it
 
 | # | Item | Needs from owner |
 |---|---|---|
-| 26 | Debris looks laggy and jumpy (round 5 #1): pieces move only when the sim thread ticks (median 12.6 ms, up to 80 ms while the solver runs), frames are ~14 ms. Fix (a) smooth poses between ticks in the renderer, or (b) debris physics on its own 60 Hz thread. | (a) or (b)? |
 | 27 | Big collapses fall as one solid piece, roof stuck together (round 5 #2). Fix (a) break pieces on hard landings, (b) stress-check a cut-off piece on its own and fail its weak links, or both. Overlaps #20 and #24. | (a), (b) or both? |
 | 24 | Unsupported parts should fall first (round 4 #3): overhangs still joined sideways wait for the stress solve; each wave fails voxels everywhere at once. Proposal: release voxels with nothing below first. | Which part went in the wrong order? |
 | 25 | A rigid piece can stay "falling" for seconds without resting (round 4 #4, from the stats log). Small. | — |

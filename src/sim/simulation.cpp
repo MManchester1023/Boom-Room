@@ -8,6 +8,12 @@
 #include <deque>
 
 #include "sim/material.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <timeapi.h>
+#endif
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -31,6 +37,10 @@ Simulation::~Simulation() { stop(); }
 void Simulation::start() {
     if (running_) return;
     running_ = true;
+    if (tuning_.rotatingDebris && tuning_.debrisThread) {
+        debrisRunning_ = true;
+        debrisThread_ = std::thread([this] { debris_main(); });
+    }
     thread_ = std::thread([this] { thread_main(); });
 }
 
@@ -38,6 +48,62 @@ void Simulation::stop() {
     if (!running_) return;
     running_ = false;
     thread_.join();
+    if (debrisRunning_) {
+        debrisRunning_ = false;
+        debrisThread_.join();
+    }
+}
+
+// Debris thread: steps every rigid piece at a fixed 60 Hz and publishes their poses.
+void Simulation::debris_main() {
+#ifdef _WIN32
+    // Windows sleeps in 15.6 ms steps by default, which made the 60 Hz steps uneven (measured
+    // gaps up to 47 ms); 1 ms timer resolution while the thread runs.
+    timeBeginPeriod(1);
+#endif
+    constexpr auto kStep = std::chrono::microseconds(16667);
+    auto next = Clock::now();
+    while (debrisRunning_) {
+        next += kStep;
+        {
+            std::lock_guard lk(worldMu_);
+            debris_tick(1.0 / 60.0);
+            publish_debris();
+        }
+        const auto now = Clock::now();
+        if (now > next + std::chrono::milliseconds(100)) next = now;  // fell far behind: do not race to catch up
+        std::this_thread::sleep_until(next);
+    }
+#ifdef _WIN32
+    timeEndPeriod(1);
+#endif
+}
+
+void Simulation::debris_tick(double dt) {
+    const auto t = Clock::now();
+    for (Chunk& c : chunks_)
+        if (c.rigid && !c.landed && advance_rigid(c, dt)) c.landed = true;
+    debrisMs_ += ms_since(t);
+    ++debrisTicks_;
+}
+
+// Sim thread: damage from debris hits and pieces that came to rest go into the world.
+void Simulation::apply_debris_events() {
+    for (auto& [v, e] : hitQueue_) hit_voxel(v, e);
+    hitQueue_.clear();
+    stats_.failedVoxels += debrisFailed_;
+    debrisFailed_ = 0;
+    for (size_t ci = 0; ci < chunks_.size();) {
+        Chunk& c = chunks_[ci];
+        if (!c.landed) { ++ci; continue; }
+        land_rigid(c);
+        if (int(c.voxels.size()) < tuning_.smallDebrisVoxels) pendingLanded_ += int(c.voxels.size());
+        else topologyDirty_ = true;
+        voxelsChanged_ = true;
+        chunks_.erase(chunks_.begin() + long(ci));
+    }
+    stats_.debrisMsTotal = debrisMs_;
+    stats_.debrisTicks = debrisTicks_;
 }
 
 void Simulation::damage_sphere(float cx, float cy, float cz, float radius, float amount) {
@@ -56,6 +122,7 @@ bool Simulation::fetch(Snapshot& out) {
     out.version = pub_.version;
     out.stats = pub_.stats;
     out.debris = pub_.debris;
+    out.debrisTime = pub_.debrisTime;
     out.nx = pub_.nx;
     out.ny = pub_.ny;
     out.nz = pub_.nz;
@@ -82,6 +149,7 @@ void Simulation::thread_main() {
         // Idle when nothing is moving: no edits, no chunks, solve converged and checked.
         bool idle;
         {
+            std::lock_guard wl(worldMu_);
             std::lock_guard lk(editMu_);
             idle = edits_.empty() && !hitDamagePending_ && failQueue_.empty() && chunks_.empty() && !topologyDirty_ && !stiffnessDirty_ && stressChecked_ &&
                    pendingLanded_ == 0;
@@ -110,10 +178,13 @@ void Simulation::release_failures(double dt) {
 
 void Simulation::step(double dt) {
     const auto t0 = Clock::now();
+    std::unique_lock worldLock(worldMu_);
+    worldLocked_ = true;
     apply_edits();
     release_failures(dt);
     const auto tc = Clock::now();
     update_chunks(dt);
+    apply_debris_events();
     stats_.chunksMsTotal += ms_since(tc);
     // Small landed pieces wait for a batch, a forced rebuild, or the end of the collapse.
     // Deferred hit damage goes in once the running solve has been checked (or nothing is solving).
@@ -126,6 +197,7 @@ void Simulation::step(double dt) {
     else if (stiffnessDirty_ && fem_.windowed()) rebuild_topology();  // the mesh is only a window
     else if (stiffnessDirty_) {
         const auto tb = Clock::now();
+        WorldUnlock unlocked(*this);
         fem_.update_stiffness(world_, &pool_);
         prevDamage_ = world_.damage;
         fem_.restart(pool_);
@@ -138,6 +210,7 @@ void Simulation::step(double dt) {
 
     const auto ts = Clock::now();
     if (!solve_done()) {
+        WorldUnlock unlocked(*this);
         // Until converged or the tick budget is spent: one iteration at a time on the CPU
         // (~5 ms on the M1 room), up to 8 per submit on the GPU, so a tick overruns its
         // budget by at most one call.
@@ -176,6 +249,9 @@ void Simulation::step(double dt) {
     stats_.gpuSolve = fem_.on_gpu();
     stats_.nodes = fem_.node_count();
     stats_.fallingChunks = int(chunks_.size());
+    if (!debrisRunning_) publish_debris();
+    worldLocked_ = false;
+    worldLock.unlock();
     stats_.tickMs = ms_since(t0);
     stats_.tickMsTotal += stats_.tickMs;
     const auto tp = Clock::now();
@@ -579,13 +655,13 @@ bool Simulation::rigid_substep(Chunk& c, double dt) {
                 const double dmg = ((cellv >> 8) & 0xff) / 255.0 + share / material(m).impactEnergy;
                 if (dmg >= 0.999) {
                     c.cells[size_t(ct.cell)] = 0;
-                    ++stats_.failedVoxels;
+                    ++debrisFailed_;
                 } else {
                     c.cells[size_t(ct.cell)] = m | (uint32_t(dmg * 255.0 + 0.5) << 8);
                 }
                 c.cellsDirty = true;
             }
-            if (ct.world != SIZE_MAX) hit_voxel(ct.world, share);
+            if (ct.world != SIZE_MAX) hitQueue_.emplace_back(ct.world, share);  // applied by the sim thread
         }
     }
     return true;
@@ -601,10 +677,7 @@ bool Simulation::advance_rigid(Chunk& c, double dt) {
     if (touching) c.w = c.w * std::exp(-(length(c.v) < 0.5 ? 8.0 : 1.5) * dt);  // rolling friction: lets tumbles die out
     const bool slow = length(c.v) < 0.25 && length(c.w) < 0.8;
     c.restTime = (touching && slow) ? c.restTime + dt : 0.0;
-    if (c.restTime >= 0.2 || c.age > 10.0) {
-        land_rigid(c);
-        return true;
-    }
+    if (c.restTime >= 0.2 || c.age > 10.0) return true;  // the sim thread writes it into the grid (apply_debris_events)
     return false;
 }
 
@@ -756,14 +829,13 @@ void Simulation::update_chunks(double dt) {
     for (size_t ci = 0; ci < chunks_.size();) {
         Chunk& c = chunks_[ci];
         if (c.rigid) {
-            if (advance_rigid(c, dt)) {
-                if (int(c.voxels.size()) < tuning_.smallDebrisVoxels) pendingLanded_ += int(c.voxels.size());
-                else topologyDirty_ = true;
-                voxelsChanged_ = true;
-                chunks_.erase(chunks_.begin() + long(ci));
-            } else {
-                ++ci;
+            // Without the debris thread, rigid pieces step here; landings go in via apply_debris_events.
+            if (!debrisRunning_ && !c.landed) {
+                const auto t = Clock::now();
+                if (advance_rigid(c, dt)) c.landed = true;
+                debrisMs_ += ms_since(t);
             }
+            ++ci;
             continue;
         }
         c.vy -= float(kGravity * dt);
@@ -987,6 +1059,7 @@ void Simulation::rebuild_topology() {
     }
     stats_.diffMsTotal += ms_since(tdiff);
     const auto tfb = Clock::now();
+    WorldUnlock unlockedBuild(*this);  // the mesh build only reads the world
     if (useWindow) {
         fem_.build(world_, grounded, &pool_, &window);
         changedSinceFull_ += changed;
@@ -1071,7 +1144,10 @@ void Simulation::check_stress() {
     const auto tsc = Clock::now();
     ++stats_.stressChecks;
     stressChecked_ = true;
-    fem_.compute_stress(world_, elemStress_, pool_);
+    {
+        WorldUnlock unlocked(*this);
+        fem_.compute_stress(world_, elemStress_, pool_);
+    }
     prevUtil_.swap(util_);
     if (prevUtil_.size() != world_.count()) prevUtil_.assign(world_.count(), 0.f);
     int over = 0;
@@ -1146,10 +1222,10 @@ void Simulation::check_stress() {
     stats_.stressMsTotal += ms_since(tsc);
 }
 
-void Simulation::publish() {
+void Simulation::publish_debris() {
     std::lock_guard lk(pubMu_);
-    pub_.stats = stats_;
     pub_.debris.clear();
+    pub_.debrisTime = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
     for (Chunk& c : chunks_) {
         if (!c.rigid) continue;
         if (c.cellsDirty || !c.shared) {
@@ -1162,10 +1238,19 @@ void Simulation::publish() {
         d.pos[0] = float(c.pos.x / h); d.pos[1] = float(c.pos.y / h); d.pos[2] = float(c.pos.z / h);
         d.quat[0] = float(c.q.w); d.quat[1] = float(c.q.x); d.quat[2] = float(c.q.y); d.quat[3] = float(c.q.z);
         d.com[0] = float(c.com.x / h); d.com[1] = float(c.com.y / h); d.com[2] = float(c.com.z / h);
+        d.vel[0] = float(c.v.x / h); d.vel[1] = float(c.v.y / h); d.vel[2] = float(c.v.z / h);
+        d.angVel[0] = float(c.w.x); d.angVel[1] = float(c.w.y); d.angVel[2] = float(c.w.z);
+        d.resting = c.restTime > 0;
         d.dim[0] = c.dim[0]; d.dim[1] = c.dim[1]; d.dim[2] = c.dim[2];
         d.cells = c.shared;
         pub_.debris.push_back(std::move(d));
     }
+    ++pub_.version;
+}
+
+void Simulation::publish() {
+    std::lock_guard lk(pubMu_);
+    pub_.stats = stats_;
     if (!voxelsChanged_ && !stressChanged_) {
         ++pub_.version;
         return;

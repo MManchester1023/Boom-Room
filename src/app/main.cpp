@@ -18,6 +18,7 @@
 #include <string>
 
 #include "app/camera.h"
+#include "render/debris_smooth.h"
 #include "render/renderer.h"
 #include "render/vk_context.h"
 #include "sim/material.h"
@@ -452,6 +453,11 @@ int main(int argc, char** argv) {
             if (statLog) std::fprintf(statLog, "t_s worst_frame_ms failed falling debris tick_ms rebuilds stiff_updates stress_checks iterations max_util\n");
         }
         double logNext = 0, worstFrame = 0;
+        // Debris smoothing between sim snapshots (STATUS #26a); BOOM_NO_SMOOTH=1 turns it off.
+        const char* ns = std::getenv("BOOM_NO_SMOOTH");
+        const bool smoothDebris = !(ns && ns[0] == '1');
+        DebrisSmoother debrisSmoother;
+        std::vector<DebrisPose> smoothed;
         while (running) {
             SDL_Event e;
             while (SDL_PollEvent(&e)) {
@@ -520,7 +526,13 @@ int main(int argc, char** argv) {
                     uploaded = snap.voxelVersion;
                 }
             }
-            renderer.set_debris(snap.debris);
+            if (smoothDebris) {
+                const double nowS = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                debrisSmoother.update(snap.debris, snap.debrisTime, nowS, smoothed);
+                renderer.set_debris(smoothed);
+            } else {
+                renderer.set_debris(snap.debris);
+            }
 
             // Hover: under the mouse, or the screen centre while looking around.
             int ww, wh;

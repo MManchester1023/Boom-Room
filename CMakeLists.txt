@@ -75,6 +75,9 @@ add_custom_target(shaders DEPENDS ${SHADER_INCS})
 add_dependencies(boomsim shaders)
 target_include_directories(boomsim PRIVATE ${SHADER_OUT})
 target_link_libraries(boomsim PUBLIC Vulkan::Vulkan)
+if(WIN32)
+  target_link_libraries(boomsim PUBLIC winmm)  # timeBeginPeriod for the 60 Hz debris thread
+endif()
 
 add_executable(boomroom
   src/app/main.cpp src/app/camera.cpp
