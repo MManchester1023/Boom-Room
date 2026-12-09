@@ -127,6 +127,11 @@ public:
         // Where the sim thread's time went since reset (ms), for solver tuning.
         double buildMsTotal = 0;        // topology scan + mesh/levels build + GPU upload + restart
         double iterateMsTotal = 0;      // CG iterations
+        double stiffMsTotal = 0; int stiffUpdates = 0;  // damage-only stiffness updates
+        double bfsMsTotal = 0, diffMsTotal = 0, femBuildMsTotal = 0, restartMsTotal = 0;  // inside the build
+        double chunksMsTotal = 0;       // update_chunks: falling pieces, rigid physics, landing
+        double publishMsTotal = 0;      // publish() snapshot copies
+        double tickMsTotal = 0;         // all ticks
         double stressMsTotal = 0;       // stress checks and the early-check probes
         int rebuilds = 0;               // mesh rebuilds since reset
         double startResidual = 0;       // relative residual at the start of the current solve (warm start)

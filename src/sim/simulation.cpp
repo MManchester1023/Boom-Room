@@ -111,7 +111,9 @@ void Simulation::step(double dt) {
     const auto t0 = Clock::now();
     apply_edits();
     release_failures(dt);
+    const auto tc = Clock::now();
     update_chunks(dt);
+    stats_.chunksMsTotal += ms_since(tc);
     // Small landed pieces wait for a batch, a forced rebuild, or the end of the collapse.
     if (pendingLanded_ > 0 && (chunks_.empty() || pendingLanded_ >= tuning_.debrisBatchVoxels)) topologyDirty_ = true;
     if (topologyDirty_) rebuild_topology();
@@ -124,6 +126,8 @@ void Simulation::step(double dt) {
         stiffnessDirty_ = false;
         begin_solve();
         stats_.buildMsTotal += ms_since(tb);
+        stats_.stiffMsTotal += ms_since(tb);
+        ++stats_.stiffUpdates;
     }
 
     const auto ts = Clock::now();
@@ -167,7 +171,10 @@ void Simulation::step(double dt) {
     stats_.nodes = fem_.node_count();
     stats_.fallingChunks = int(chunks_.size());
     stats_.tickMs = ms_since(t0);
+    stats_.tickMsTotal += stats_.tickMs;
+    const auto tp = Clock::now();
     publish();
+    stats_.publishMsTotal += ms_since(tp);
 }
 
 int Simulation::solve(int maxIters) {
@@ -793,6 +800,8 @@ void Simulation::rebuild_topology() {
         voxelsChanged_ = true;
     }
     stats_.solidVoxels = solid;
+    stats_.bfsMsTotal += ms_since(tb);
+    const auto tdiff = Clock::now();
     if (tuning_.weakLinkCheck) {
         const auto tw = Clock::now();
         WeakLinkResult wl;
@@ -901,6 +910,8 @@ void Simulation::rebuild_topology() {
             }
         }
     }
+    stats_.diffMsTotal += ms_since(tdiff);
+    const auto tfb = Clock::now();
     if (useWindow) {
         fem_.build(world_, grounded, &pool_, &window);
         changedSinceFull_ += changed;
@@ -911,11 +922,14 @@ void Simulation::rebuild_topology() {
         changedSinceFull_ = 0;
         windowedRuns_ = 0;
     }
+    stats_.femBuildMsTotal += ms_since(tfb);
+    const auto trs = Clock::now();
     prevGrounded_ = grounded;
     prevDamage_ = world_.damage;
     dirtyAll_ = false;
     fem_.restart(pool_);
     begin_solve();
+    stats_.restartMsTotal += ms_since(trs);
     stats_.buildMsTotal += ms_since(tb);
     ++stats_.rebuilds;
 }
