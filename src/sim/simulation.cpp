@@ -41,7 +41,11 @@ double hash01(uint32_t x) {
 // voxels from the point), at least 30 degrees off the cracks before it, that leaves voxels on both
 // sides. Cracks are paid in turn from `budget` (J); once the cheapest costs more than is left, the
 // cracking stops. Returns the voxels failed.
-int crack_cells(std::vector<CrackCell>& cells, V3 point, V3 n, double budget, int planes, uint32_t seed) {
+// balanced (STATUS #31): rank planes by cost per voxel on the smaller side instead. *spent (if
+// given) gets what the cracks cost.
+int crack_cells(std::vector<CrackCell>& cells, V3 point, V3 n, double budget, int planes, uint32_t seed, bool balanced,
+                double* spent) {
+    if (spent) *spent = 0;
     constexpr double kPi = 3.14159265358979323846;
     constexpr int kAngles = 12;
     constexpr int kOffsets[5] = {0, 2, -2, 4, -4};
@@ -57,7 +61,7 @@ int crack_cells(std::vector<CrackCell>& cells, V3 point, V3 n, double budget, in
     double left = budget;
     std::vector<int> used;  // direction indices of the cracks so far
     for (int k = 0; k < planes; ++k) {
-        double bestCost = 1e300;
+        double bestCost = 1e300, bestScore = 1e300;
         int bestJ = -1;
         V3 bestM, bestO;
         double bestHalf = 0;
@@ -75,17 +79,20 @@ int crack_cells(std::vector<CrackCell>& cells, V3 point, V3 n, double budget, in
                 const V3 o = point + m * ((s + 0.01) * h);  // 0.01: off exact voxel boundaries
                 double cost = 0;
                 bool below = false, above = false, any = false;
+                size_t nBelow = 0, nAbove = 0;
                 for (const CrackCell& cl : cells) {
                     if (cl.failed) continue;
                     const double d = dot(cl.p - o, m);
-                    if (d < -half) below = true;
-                    else if (d >= half) above = true;
+                    if (d < -half) { below = true; ++nBelow; }
+                    else if (d >= half) { above = true; ++nAbove; }
                     else {
                         any = true;
                         cost += (1.0 - std::min(1.f, cl.dmg)) * material(cl.mat).impactEnergy;
                     }
                 }
-                if (any && below && above && cost < bestCost) {
+                const double score = balanced ? cost / double(std::max<size_t>(1, std::min(nBelow, nAbove))) : cost;
+                if (any && below && above && score < bestScore) {
+                    bestScore = score;
                     bestCost = cost;
                     bestJ = j;
                     bestM = m;
@@ -96,6 +103,7 @@ int crack_cells(std::vector<CrackCell>& cells, V3 point, V3 n, double budget, in
         }
         if (bestJ < 0 || bestCost > left) break;
         left -= bestCost;
+        if (spent) *spent += bestCost;
         used.push_back(bestJ);
         for (CrackCell& cl : cells) {
             if (cl.failed) continue;
@@ -227,8 +235,11 @@ void Simulation::crack_on_landing(Chunk& c, double impactEnergy) {
     c.crackCooldown = tuning_.crackCooldown;
     const int planes = std::clamp(int(impactEnergy / (tuning_.crackEnergyPerKg * mass)), 1, std::max(1, tuning_.crackMaxPlanes));
     const uint32_t seed = uint32_t(c.id) * 2654435761u + uint32_t(c.cracks++) * 40503u;
-    const int failed = crack_cells(cc, point, normal, double(tuning_.crackAbsorbed) * impactEnergy, planes, seed);
+    const double budget = double(tuning_.crackAbsorbed) * impactEnergy;
+    double spent = 0;
+    const int failed = crack_cells(cc, point, normal, budget, planes, seed, tuning_.crackBalanced, &spent);
     if (failed == 0) return;
+    if (tuning_.crackAccumulate && budget > 0) c.hitPerKg *= std::max(0.0, 1.0 - spent / budget);  // #31: the rest stays
     if (c.rigid) {
         for (size_t i = 0; i < cc.size(); ++i)
             if (cc[i].failed) c.cells[where[i]] = 0;
@@ -273,6 +284,7 @@ bool Simulation::build_part(const Chunk& c, const std::vector<int32_t>& list, Ch
     out.restTime = 0;
     out.age = c.age;
     out.crackCooldown = c.crackCooldown;
+    out.hitPerKg = c.hitPerKg;
     out.cracks = c.cracks;
     return true;
 }
@@ -323,6 +335,7 @@ void Simulation::split_rigid(Chunk& c) {
             --room;
         } else {
             keep.insert(keep.end(), parts[k].begin(), parts[k].end());
+            ++stats_.crackPartsMerged;
         }
     }
     Chunk body;
@@ -1134,9 +1147,16 @@ bool Simulation::advance_rigid(Chunk& c, double dt) {
     bool touching = false;
     for (int i = 0; i < n; ++i) touching = rigid_substep(c, dt / n);
     if (c.crackEnergy > 0) {  // #27a: a hard hit this step may crack the piece (and split it)
-        const double e = c.crackEnergy;
+        double e = c.crackEnergy;
         c.crackEnergy = 0;
-        crack_on_landing(c, e);
+        if (tuning_.crackAccumulate && c.mass > 0) {  // #31: hits add up
+            if (e >= tuning_.crackMinHitPerKg * c.mass) {
+                c.hitPerKg += e / c.mass;
+                crack_on_landing(c, c.hitPerKg * c.mass);
+            }
+        } else {
+            crack_on_landing(c, e);
+        }
     }
     if (touching) c.w = c.w * std::exp(-(length(c.v) < 0.5 ? 8.0 : 1.5) * dt);  // rolling friction: lets tumbles die out
     const bool slow = length(c.v) < 0.25 && length(c.w) < 0.8;

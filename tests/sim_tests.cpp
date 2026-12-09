@@ -443,10 +443,10 @@ void test_rigid_straight_drop() {
 // stops happening, never settles, or ends in a very different pile, not small drift. Re-pin the
 // kExpect* values (midpoint of the two runs) when a deliberate change shifts the outcome.
 void test_room_collapse_outcome() {
-    constexpr double kExpectFailed = 7567;  // failed voxels since reset
-    constexpr double kExpectSolid = 24656;  // solid voxels at the end
-    constexpr double kExpectFloor = 16040;  // solid voxels in floor layers y = 0..1
-    constexpr double kExpectRest = 247;     // first step with no falling chunks for 30 steps (re-pinned 2026-12-09: fragments keep pieces flying longer; measured 115 rotation off, 379 on)
+    constexpr double kExpectFailed = 6458;  // failed voxels since reset (re-pinned 2026-12-09 for #31: 5866 / 7051)
+    constexpr double kExpectSolid = 25880;  // solid voxels at the end (#31: 26589 / 25171)
+    constexpr double kExpectFloor = 16580;  // solid voxels in floor layers y = 0..1 (#31: 16720 / 16439)
+    constexpr double kExpectRest = 124;     // first step with no falling chunks for 30 steps (re-pinned 2026-12-09 for #31, balanced cracks: measured 174 rotation on, 73 off)
     constexpr double kTol = 0.25;          // +/- around each expectation
     constexpr double kTolRest = 0.6;       // wide band for the rest step: the collapse is chaotic
     constexpr double kMaxRest = 450;       // absolute cap on the rest step
@@ -946,17 +946,56 @@ void test_overhangs_fall_first() {
     CHECK(rest >= 0 && room.stats().fallingChunks == 0);
     CHECK(room.stats().maxLandLift <= 4);
 }
+// STATUS #31: hits add up. A slab drops 0.1 m onto a ridge (about 1 J/kg, under the 1.5 J/kg a
+// single hit needs) and then tips onto the floor (a second hit): with the damage total on it
+// cracks, with one-hit-must-do-it it lands whole.
+void test_hits_add_up() {
+    struct Run { int cracked = 0, landed = 0, largest = 0, falling = -1; };
+    auto run = [](bool accumulate, int gap) {
+        Simulation sim(32, 30, 32);
+        World& w = sim.world();
+        sim.tuning().tickBudgetMs = 1e9;
+        sim.tuning().crackAccumulate = accumulate;
+        sim.tuning().overhangReach = 0;
+        w.fill(0, 0, 0, 31, 1, 31, MAT_CONCRETE);                         // floor y 0..1
+        w.fill(11, 2, 8, 12, 6, 23, MAT_CONCRETE);                        // ridge, top at y 6, 4 voxels off the slab centre
+        w.fill(10, 7 + gap, 10, 21, 8 + gap, 21, MAT_CONCRETE);           // slab, centre off the ridge
+        sim.structure_changed();
+        Run r;
+        int steps = 0;
+        do {
+            sim.step(1.0 / 30.0);
+            ++steps;
+        } while ((sim.stats().fallingChunks > 0 || steps < 5) && steps < 600);
+        r.cracked = sim.stats().piecesCracked;
+        r.landed = sim.stats().landedPieces;
+        r.largest = sim.stats().largestLanded;
+        r.falling = sim.stats().fallingChunks;
+        return r;
+    };
+    const int gap = 1;  // measured: a 0.2 m drop cracks in one hit here (both modes); 0.1 m only adds up
+    const Run off = run(false, gap), on = run(true, gap);
+    for (const Run* r : {&off, &on})
+        std::printf("    hits add up %s (gap %d): cracked %d, landed pieces %d, largest %d voxels, falling %d\n", r == &on ? "on " : "off", gap,
+                    r->cracked, r->landed, r->largest, r->falling);
+    CHECK(off.falling == 0 && on.falling == 0);
+    CHECK(off.cracked == 0);
+    CHECK(on.cracked >= 1 && on.landed >= 2);
+}
 // Probe (not a test): the room collapse of test 14, run longer, with cracking off and on, twice
 // each. Run as `sim_tests probe-crack`.
 void probe_crack() {
-    for (int rep = 0; rep < 2; ++rep)
+    for (int rep = 0; rep < (std::getenv("ONE_RUN") ? 1 : 2); ++rep)  // ONE_RUN: one run, cracking on only
         for (bool crack : {false, true}) {
+            if (std::getenv("ONE_RUN") && !crack) continue;
             const auto t0 = Clock::now();
             Simulation sim(128, 48, 128);
             sim.tuning().tickBudgetMs = 1e9;
             sim.tuning().crackOnLanding = crack;
             if (const char* e = std::getenv("SUBSAMPLE")) sim.tuning().subsampleContacts = std::atoi(e) != 0;
             if (const char* e = std::getenv("OVERHANG")) sim.tuning().overhangReach = std::atoi(e);
+            if (const char* e = std::getenv("CRACKACC")) sim.tuning().crackAccumulate = std::atoi(e) != 0;
+            if (const char* e = std::getenv("CRACKBAL")) sim.tuning().crackBalanced = std::atoi(e) != 0;
             build_m1_room(sim.world());
             sim.structure_changed();
             sim.step(0.0);
@@ -986,6 +1025,7 @@ void probe_crack() {
                         int(crack), rep + 1, s.piecesCracked, s.crackFailedVoxels, s.landedPieces, s.largestLanded,
                         s.failedVoxels, s.fragmentsSpawned, rest, s.fallingChunks, solid_count(sim.world()), s.debrisMsTotal,
                         ms_since(t0), s.straightByCount, s.straightByCells, s.straightBySamples, s.largestStraight, s.largestRigid);
+            std::printf("    crack parts merged %d\n", s.crackPartsMerged);
             std::printf("    subsampled pieces %d, overhang released %d voxels in %d rebuilds (%.1f ms, %d rebuilds), first release step %d\n",
                         s.subsampledPieces, s.overhangReleased, s.overhangReleases, s.overhangMs, s.rebuilds, firstOverhang);
         }
@@ -1026,9 +1066,13 @@ int main(int argc, char** argv) {
         {"20 cut-off piece breaks at weak links", test_cut_piece_breaks},
         {"21 big pieces tumble as rigid bodies", test_big_pieces_tumble},
         {"22 overhangs fall first", test_overhangs_fall_first},
+        {"23 hits add up and crack pieces", test_hits_add_up},
     };
     int failed = 0;
+    // `sim_tests 23` runs only the tests whose name starts with "23 ".
+    const std::string only = argc > 1 ? std::string(argv[1]) + " " : std::string();
     for (const Test& t : tests) {
+        if (!only.empty() && std::string(t.name).rfind(only, 0) != 0) continue;
         std::printf("[ RUN  ] %s\n", t.name);
         g_failures = 0;
         const auto t0 = Clock::now();

@@ -122,6 +122,15 @@ public:
         int crackMaxPlanes = 3;
         int crackMinVoxels = 8;
         double crackCooldown = 0.3;
+        // STATUS #31: hits add up. Every hit of at least crackMinHitPerKg adds its energy per kg to
+        // the piece's damage total; the piece cracks once the total reaches crackEnergyPerKg, and the
+        // energy the cracks cost comes off it (split parts keep the rest). false = one hit must do it.
+        bool crackAccumulate = true;
+        double crackMinHitPerKg = 0.05;  // ignore resting contact (guess)
+        // STATUS #31: a crack runs where the piece is weakest for its size: the plane with the lowest
+        // cost per voxel on its smaller side, not the cheapest one (which chipped edges: the roof's
+        // first 3 cracks cut off 79 of 8,872 voxels, measured). false = cheapest plane.
+        bool crackBalanced = true;
         // STATUS #27b: a big piece that has just been cut off is stress-checked on its own and its
         // weak links fail before it falls (fields owned by that work; values are guesses).
         bool checkCutPieces = true;
@@ -203,6 +212,7 @@ public:
         int largestRigid = 0;           // voxels of the biggest rigid piece made
         int subsampledPieces = 0;       // rigid pieces whose contact corners were thinned out
         int piecesCracked = 0, crackFailedVoxels = 0;  // #27a: crack events that failed voxels, and those voxels
+        int crackPartsMerged = 0;       // parts of a crack kept on the main piece (piece cap or contact cap)
         int landedPieces = 0, largestLanded = 0;        // pieces of 2+ voxels written back into the grid; voxels of the biggest
         int cutPiecesChecked = 0, cutFailedVoxels = 0; // #27b
         int piecesCutOff = 0;           // pieces cut off from the ground (split parts counted, fragments not)
@@ -295,6 +305,7 @@ private:
         // #27a: hardest hit since the last advance (J; contact point in the local frame like com,
         // surface normal in the world frame), time left before it may crack again, cracks so far.
         double crackEnergy = 0, crackCooldown = 0;
+        double hitPerKg = 0;            // #31: damage total, J/kg of hits not yet spent on cracks
         double touchTime = 0;         // #25: seconds in continuous contact (rest after Tuning::maxRollSeconds)
         V3 crackPoint, crackNormal;
         int cracks = 0;
