@@ -269,6 +269,33 @@ void test_gpu_matches_cpu() {
     CHECK(rel_err(g.ground_reaction_y(), cpu.ground_reaction_y()) < 1e-4);
 }
 
+// Two small pieces (27 voxels each) fall onto a slab one after the other. With batching the first
+// landing waits for the second (one solve for both); without it each landing solves. Either way
+// every landed voxel ends up in the mesh once the pieces stop falling.
+void test_small_debris_batching() {
+    struct Run { int rebuilds; size_t elements, solid; };
+    auto run = [](int smallDebris) {
+        Simulation sim(16, 40, 16);
+        World& w = sim.world();
+        w.fill(0, 0, 0, 15, 1, 15, MAT_CONCRETE);
+        w.fill(2, 8, 2, 4, 10, 4, MAT_CONCRETE);     // lands first
+        w.fill(10, 30, 10, 12, 32, 12, MAT_CONCRETE);  // lands later
+        sim.tuning().smallDebrisVoxels = smallDebris;
+        sim.structure_changed();
+        for (int i = 0; i < 600; ++i) sim.step(0.016);
+        size_t solid = 0;
+        for (size_t v = 0; v < sim.world().count(); ++v) solid += sim.world().mat[v] != MAT_AIR;
+        return Run{sim.stats().rebuilds, sim.fem().element_count(), solid};
+    };
+    const Run each = run(0), batched = run(100);
+    std::printf("    rebuilds: every landing %d, batched %d; mesh elements %zu / %zu of %zu solid voxels\n", each.rebuilds,
+                batched.rebuilds, each.elements, batched.elements, batched.solid);
+    CHECK(batched.rebuilds < each.rebuilds);
+    CHECK(each.elements == each.solid);
+    CHECK(batched.elements == batched.solid);
+    CHECK(batched.solid == each.solid);
+}
+
 struct Test {
     const char* name;
     std::function<void()> fn;
@@ -286,6 +313,7 @@ int main() {
         {"6 damage tool removes voxels", test_damage_tool},
         {"7 M1 room is stable", test_m1_room},
         {"8 GPU solve matches CPU", test_gpu_matches_cpu},
+        {"9 small debris batching", test_small_debris_batching},
     };
     int failed = 0;
     for (const Test& t : tests) {

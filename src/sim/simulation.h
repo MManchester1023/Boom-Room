@@ -36,6 +36,17 @@ public:
         // non-empty list, those voxels fail without waiting for full convergence (guess).
         int firstSetCheck = 30;
         float setCheckGrowth = 1.5f;
+        // The list counts as stable when it differs from the last one by at most this
+        // fraction of its size (voxels in one list but not the other), so a solve that
+        // never quite settles (a piece hanging by a few weak links) still ends early.
+        // 0 = the lists must be equal (guess).
+        float setChangeTolerance = 0.02f;
+        // A piece smaller than this many voxels that lands on the ground or the structure does
+        // not trigger a new solve by itself: it waits until debrisBatchVoxels have piled up,
+        // another change forces a solve, or nothing is falling any more. 0 = every landing
+        // solves at once (guesses).
+        int smallDebrisVoxels = 100;
+        int debrisBatchVoxels = 1000;
     };
 
     struct Stats {
@@ -121,6 +132,7 @@ private:
     void begin_solve();
     void overloaded_voxels(std::vector<int32_t>& out);
     void checkpoint();
+    static float set_changed(const std::vector<int32_t>& a, const std::vector<int32_t>& b);
     void publish();
     void fail_voxel(size_t v);
 
@@ -136,6 +148,7 @@ private:
     int32_t nextChunkId_ = 0;
     bool topologyDirty_ = true, stiffnessDirty_ = false, stressChecked_ = false;
     bool shockPending_ = false;  // voxels failed since the last stress check
+    int pendingLanded_ = 0;      // voxels of small pieces landed but not yet in the mesh
     bool solving_ = false;
     bool setStable_ = false;        // the overloaded set stopped changing (early check)
     int nextCheckpoint_ = 0;

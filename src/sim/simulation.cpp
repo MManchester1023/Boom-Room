@@ -80,7 +80,8 @@ void Simulation::thread_main() {
         bool idle;
         {
             std::lock_guard lk(editMu_);
-            idle = edits_.empty() && chunks_.empty() && !topologyDirty_ && !stiffnessDirty_ && stressChecked_;
+            idle = edits_.empty() && chunks_.empty() && !topologyDirty_ && !stiffnessDirty_ && stressChecked_ &&
+                   pendingLanded_ == 0;
         }
         if (idle) std::this_thread::sleep_for(std::chrono::milliseconds(4));
         else if (stats_.tickMs < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -91,6 +92,8 @@ void Simulation::step(double dt) {
     const auto t0 = Clock::now();
     apply_edits();
     update_chunks(dt);
+    // Small landed pieces wait for a batch, a forced rebuild, or the end of the collapse.
+    if (pendingLanded_ > 0 && (chunks_.empty() || pendingLanded_ >= tuning_.debrisBatchVoxels)) topologyDirty_ = true;
     if (topologyDirty_) rebuild_topology();
     else if (stiffnessDirty_) {
         const auto tb = Clock::now();
@@ -194,6 +197,7 @@ void Simulation::apply_edits() {
         if (e.kind == Edit::Reset) {
             build_m1_room(world_);
             chunks_.clear();
+            pendingLanded_ = 0;
             stats_ = Stats{};
             shockPending_ = false;
             topologyDirty_ = true;
@@ -262,7 +266,8 @@ void Simulation::update_chunks(double dt) {
         if (landed) {
             // Comes to rest and joins the static structure. Impact damage arrives with debris (M2).
             for (size_t v : c.voxels) world_.chunk[v] = -1;
-            topologyDirty_ = true;
+            if (int(c.voxels.size()) < tuning_.smallDebrisVoxels) pendingLanded_ += int(c.voxels.size());
+            else topologyDirty_ = true;
             voxelsChanged_ = true;
             chunks_.erase(chunks_.begin() + long(ci));
         } else {
@@ -275,6 +280,7 @@ void Simulation::rebuild_topology() {
     const auto tb = Clock::now();
     topologyDirty_ = false;
     stiffnessDirty_ = false;
+    pendingLanded_ = 0;
     const size_t n = world_.count();
     // Grounded = face-connected through static solid voxels to the bottom layer.
     std::vector<uint8_t> grounded(n, 0);
@@ -360,6 +366,19 @@ void Simulation::overloaded_voxels(std::vector<int32_t>& out) {
     }
 }
 
+// Share of voxels in one sorted list but not the other, relative to the larger list.
+float Simulation::set_changed(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+    size_t i = 0, j = 0, diff = 0;
+    while (i < a.size() && j < b.size()) {
+        if (a[i] == b[j]) { ++i; ++j; }
+        else if (a[i] < b[j]) { ++diff; ++i; }
+        else { ++diff; ++j; }
+    }
+    diff += (a.size() - i) + (b.size() - j);
+    const size_t n = std::max(a.size(), b.size());
+    return n ? float(double(diff) / double(n)) : 0.f;
+}
+
 void Simulation::checkpoint() {
     // Most re-solves settle which voxels fail long before the residual reaches the
     // tolerance, and near-broken structures may not reach it at all. So list the
@@ -368,7 +387,7 @@ void Simulation::checkpoint() {
     const auto ts = Clock::now();
     overloaded_voxels(set_);
     stats_.stressMsTotal += ms_since(ts);
-    if (haveSet_ && !set_.empty() && set_ == lastSet_) {
+    if (haveSet_ && !set_.empty() && set_changed(set_, lastSet_) <= tuning_.setChangeTolerance) {
         setStable_ = true;
         ++stats_.earlyChecks;
     }
