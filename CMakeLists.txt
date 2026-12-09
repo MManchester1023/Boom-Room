@@ -47,7 +47,7 @@ target_link_libraries(imgui PUBLIC SDL3::SDL3 Vulkan::Vulkan)
 # Simulation: no window or renderer dependencies, so it can be tested headless. The
 # load-path solve uses Vulkan compute when a GPU is available (src/sim/gpu_fem.cpp).
 add_library(boomsim STATIC
-  src/sim/material.cpp src/sim/world.cpp src/sim/fem.cpp src/sim/gpu_fem.cpp src/sim/simulation.cpp
+  src/sim/material.cpp src/sim/world.cpp src/sim/fem.cpp src/sim/gpu_fem.cpp src/sim/loadpath.cpp src/sim/simulation.cpp
   src/core/thread_pool.cpp)
 target_include_directories(boomsim PUBLIC src)
 target_compile_options(boomsim PRIVATE -O3 -march=x86-64-v3 -Wall -Wextra)

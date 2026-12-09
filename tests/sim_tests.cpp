@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -233,7 +234,7 @@ void test_m1_room() {
     CHECK(rel_err(r, w) < 0.005);
 }
 
-// The GPU solve (design.md §13.5) against the CPU one on the M1 room: same stresses to well
+// The GPU solve (design.md Â§13.5) against the CPU one on the M1 room: same stresses to well
 // inside the solver tolerance. Skipped when there is no usable GPU.
 void test_gpu_matches_cpu() {
     std::string why;
@@ -430,6 +431,141 @@ void test_rigid_straight_drop() {
     CHECK(oldGone);
 }
 
+// The full M1 room collapse (the -x, +x and -z walls removed below the roof), with and without
+// rotating debris. The collapse is chaotic: harmless solver or debris changes move single numbers
+// by 10-20% (STATUS #10), so the bands below are wide on purpose. They catch a collapse that
+// stops happening, never settles, or ends in a very different pile, not small drift. Re-pin the
+// kExpect* values (midpoint of the two runs) when a deliberate change shifts the outcome.
+void test_room_collapse_outcome() {
+    constexpr double kExpectFailed = 7567;  // failed voxels since reset
+    constexpr double kExpectSolid = 24656;  // solid voxels at the end
+    constexpr double kExpectFloor = 16040;  // solid voxels in floor layers y = 0..1
+    constexpr double kExpectRest = 153;     // first step with no falling chunks for 30 steps
+    constexpr double kTol = 0.25;          // +/- around each expectation
+    constexpr double kTolRest = 0.5;       // wider band for the rest step (measured 107..190)
+    constexpr double kMaxRest = 450;       // absolute cap on the rest step
+    constexpr double kMaxRunSpread = 0.30; // the two runs' failed counts may differ by this much
+
+    struct Out { int failed, rest, falling; size_t solid, floor; long long iterations; };
+    auto run = [](bool rotating) {
+        Simulation sim(128, 48, 128);
+        sim.tuning().tickBudgetMs = 1e9;  // every tick solves fully: no dependence on wall-clock speed
+        sim.tuning().rotatingDebris = rotating;
+        build_m1_room(sim.world());
+        sim.structure_changed();
+        sim.step(0.0);
+        sim.step(0.0);
+        sim.world().fill(20, 2, 22, 21, 31, 101, MAT_AIR);
+        sim.world().fill(102, 2, 22, 103, 31, 101, MAT_AIR);
+        sim.world().fill(22, 2, 20, 101, 31, 21, MAT_AIR);
+        sim.structure_changed();
+        int rest = -1, calm = 0;
+        bool seenFalling = false;
+        for (int i = 0; i < 600; ++i) {
+            sim.step(1.0 / 30.0);
+            if (sim.stats().fallingChunks > 0) {
+                seenFalling = true;
+                calm = 0;
+            } else if (seenFalling && ++calm == 30 && rest < 0) {
+                rest = i - 29;
+            }
+        }
+        Out o{};
+        o.failed = sim.stats().failedVoxels;
+        o.falling = sim.stats().fallingChunks;
+        o.rest = rest;
+        o.iterations = sim.stats().totalIterations;
+        const World& w = sim.world();
+        o.solid = solid_count(w);
+        for (int y = 0; y <= 1; ++y)
+            for (int z = 0; z < 128; ++z)
+                for (int x = 0; x < 128; ++x) o.floor += w.solid(x, y, z);
+        return o;
+    };
+    const Out on = run(true), off = run(false);
+    for (const Out* o : {&on, &off})
+        std::printf("    rotating %d: failed %d, solid %zu, floor %zu, falling %d, rest step %d, iterations %lld\n",
+                    int(o == &on), o->failed, o->solid, o->floor, o->falling, o->rest, o->iterations);
+    auto within = [&](double v, double expect, double tol) { return std::fabs(v - expect) <= tol * expect; };
+    for (const Out* o : {&on, &off}) {
+        CHECK(o->falling == 0);
+        CHECK(within(o->failed, kExpectFailed, kTol));
+        CHECK(within(double(o->solid), kExpectSolid, kTol));
+        CHECK(within(double(o->floor), kExpectFloor, kTol));
+        CHECK(o->rest >= 0 && within(o->rest, kExpectRest, kTolRest) && o->rest <= kMaxRest);
+    }
+    CHECK(std::fabs(double(on.failed - off.failed)) <= kMaxRunSpread * std::max(on.failed, off.failed));
+}
+
+// Local re-solve (Tuning::localSolve) against a full solve, for a small hole in a thick part of
+// the -z wall of the M1 room, far from the door, windows and roof beams. Both runs apply the edit
+// through damage_sphere (the queued path), so neither is forced to a full rebuild.
+// The utilization readout compared is the published snapshot (what the renderer shows); the
+// direct stress_at() readout is also printed, it is zero outside a window's mesh.
+void test_local_matches_full() {
+    struct Run {
+        std::unique_ptr<Simulation> sim;
+        int failed = 0, windowed = 0;
+        bool converged = false;
+        std::vector<float> util;
+    };
+    auto run = [](bool local) {
+        Run r;
+        r.sim = std::make_unique<Simulation>(128, 48, 128);
+        Simulation& sim = *r.sim;
+        sim.tuning().tickBudgetMs = 1e9;
+        sim.tuning().impactAbsorbed = 0.f;
+        sim.tuning().rotatingDebris = false;
+        sim.tuning().localSolve = local;
+        build_m1_room(sim.world());
+        sim.structure_changed();
+        sim.step(0.0);
+        sim.step(0.0);
+        // Centre of voxel (41,16,20): the radius reaches its 3x3x3 neighbourhood, not the next ring.
+        const float h = kVoxelSize;
+        sim.damage_sphere(41.5f * h, 16.5f * h, 20.5f * h, 1.8f * h, 1000.f);
+        for (int i = 0; i < 60; ++i) sim.step(1.0 / 30.0);
+        r.failed = sim.stats().failedVoxels;
+        r.windowed = sim.stats().windowedRebuilds;
+        r.converged = sim.stats().converged;
+        Simulation::Snapshot snap;
+        sim.fetch(snap);
+        r.util = snap.util;
+        std::printf("    localSolve %d: failed %d, windowed rebuilds %d, rebuilds %d, skipped %d, converged %d, max util %.3f\n",
+                    int(local), r.failed, r.windowed, sim.stats().rebuilds, sim.stats().skippedRebuilds,
+                    int(r.converged), sim.stats().maxUtilization);
+        return r;
+    };
+    Run full = run(false), loc = run(true);
+    CHECK(full.converged && loc.converged);
+    CHECK(full.windowed == 0);
+    CHECK(loc.windowed > 0);
+    CHECK(full.failed > 0);
+    CHECK(std::abs(full.failed - loc.failed) <= std::max(5, full.failed / 10));
+    CHECK(full.util.size() == loc.util.size() && !full.util.empty());
+    std::vector<size_t> idx(full.util.size());
+    for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+    const size_t top = 20;
+    std::partial_sort(idx.begin(), idx.begin() + top, idx.end(),
+                      [&](size_t a, size_t b) { return full.util[a] > full.util[b]; });
+    double worstAbs = 0, worstRel = 0;
+    int bad = 0, directZero = 0;
+    for (size_t k = 0; k < top; ++k) {
+        const double a = full.util[idx[k]], b = loc.util[idx[k]];
+        const double d = std::fabs(a - b);
+        worstAbs = std::max(worstAbs, d);
+        worstRel = std::max(worstRel, d / std::max(a, 1e-9));
+        if (d > 0.02 && d > 0.10 * a) ++bad;
+        int x, y, z;
+        full.sim->world().coords(idx[k], x, y, z);
+        if (loc.sim->stress_at(x, y, z).utilization == 0.f) ++directZero;
+    }
+    std::printf("    top-20 utilization: full %.3f..%.3f, worst diff %.4f abs / %.1f%% rel, outside tolerance %d, "
+                "stress_at() zero in local run for %d of 20\n",
+                full.util[idx[0]], full.util[idx[top - 1]], worstAbs, worstRel * 100, bad, directZero);
+    CHECK(bad == 0);
+}
+
 struct Test {
     const char* name;
     std::function<void()> fn;
@@ -452,6 +588,8 @@ int main() {
         {"11 rigid debris tumbles and settles", test_rigid_tumbling},
         {"12 rotation off keeps old path", test_rotation_off},
         {"13 straight drop stays straight", test_rigid_straight_drop},
+        {"14 room collapse outcome", test_room_collapse_outcome},
+        {"15 local solve matches full solve", test_local_matches_full},
     };
     int failed = 0;
     for (const Test& t : tests) {

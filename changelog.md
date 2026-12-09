@@ -1,6 +1,9 @@
-# Changelog
+﻿# Changelog
 
 Newest first. ✔ #N marks a finished STATUS item.
+
+## 2026-12-09
+- #10 (ideas 2, 3, 6) Mat left 2 and 3 to me: both are built and kept OFF by default. Local re-solve (Tuning::localSolve, windowRadius 8, windowMaxFraction, driftLimit, maxWindowedRuns): after a small change only a window of voxels is re-solved with the rest frozen at its last displacements (FemSolver::build(..., window), increment solve). On the room collapse a window solve is 1-5k elements and 15-40 ms instead of 17-32k and 100-400 ms, but freezing the far field hides cascades (walls cut: 36k voxels survive vs 25k with the full solve), so it stays off. Tuning::skipUnchanged (on): skips the rebuild when grounded voxels and damage are exactly as the mesh was built (exact; fired once in my probe). Weak-link pre-check (loadpath.cpp, Tuning::weakLinkCheck): max-flow (Dinic) of weight to the ground with generous per-face strengths; costs ~50 ms per rebuild and found nothing in the collapse scenarios (flow ratio 1.0), so it stays off; strengths are guesses. Tests: 14 rest-step band widened to 50% (helper), new test 15 compares local vs full solve on a small wall hole (helper; its utilization comparison is weak because the top-20 voxels lie outside the window). All 15 pass.
 
 ## 2026-12-08
 - ✔ #4 Glass colour: Mat left it to me. Glass keeps its pale green-teal; the water reservation in design.md §16.2 is narrowed to saturated blues (hue 200-260°). No code change.

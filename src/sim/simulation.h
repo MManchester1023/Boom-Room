@@ -61,6 +61,23 @@ public:
         int maxRigidChunks = 32;
         int maxRigidCells = 200000;
         int maxRigidSamples = 3000;
+        // Local re-solve (STATUS #10): after a change, only the voxels within windowRadius of it
+        // are solved again (the rest keeps its last displacements), when that is under
+        // windowMaxFraction of the structure. A full solve is forced after maxWindowedRuns
+        // windows in a row or once driftLimit of the structure has changed since the last full
+        // one, so errors from the frozen part cannot pile up. false = always solve everything
+        // (all guesses).
+        // Weak-link pre-check (loadpath.h): before each solve, voxels at the edge of a part whose
+        // weight the faces around it cannot carry fail at once. Off until measured (guess).
+        bool weakLinkCheck = false;
+        bool localSolve = false;  // off: a window freezes the far field, which hides cascades (changelog)
+        // Skip the rebuild and re-solve when the grounded voxels and their damage are exactly
+        // what the current mesh was built from (exact, not an approximation).
+        bool skipUnchanged = true;
+        int windowRadius = 8;
+        float windowMaxFraction = 0.6f;
+        float driftLimit = 0.05f;
+        int maxWindowedRuns = 12;
     };
 
     struct Stats {
@@ -86,6 +103,12 @@ public:
         double stressMsTotal = 0;       // stress checks and the early-check probes
         int rebuilds = 0;               // mesh rebuilds since reset
         double startResidual = 0;       // relative residual at the start of the current solve (warm start)
+        int weakLinkFails = 0;          // voxels failed by the weak-link pre-check
+        double weakLinkMs = 0;          // time spent in it
+        double lastFlowRatio = 1;       // carried / total weight at the last check
+        int skippedRebuilds = 0;        // rebuilds skipped because nothing in the mesh had changed
+        int windowedRebuilds = 0;       // rebuilds that solved only a window around the change, since reset
+        size_t windowElements = 0;      // elements of the last windowed rebuild
     };
 
     // Per-voxel values the renderer and readouts need, published by the sim thread.
@@ -115,7 +138,7 @@ public:
     // --- synchronous use (tests); do not mix with start() ---
     World& world() { return world_; }
     // Call after editing world() directly.
-    void structure_changed() { topologyDirty_ = true; }
+    void structure_changed() { topologyDirty_ = true; dirtyAll_ = true; }
     void step(double dt);
     // Solves the current structure to convergence (no damage step). Returns iterations.
     int solve(int maxIters = 200000);
@@ -189,6 +212,12 @@ private:
     int32_t nextChunkId_ = 0;
     bool topologyDirty_ = true, stiffnessDirty_ = false, stressChecked_ = false;
     bool shockPending_ = false;  // voxels failed since the last stress check
+    // What the current mesh was built from, to find what changed (local re-solve).
+    std::vector<uint8_t> prevGrounded_;
+    std::vector<float> prevDamage_;
+    bool dirtyAll_ = true;       // the world was edited from outside: no window possible
+    size_t changedSinceFull_ = 0;
+    int windowedRuns_ = 0;
     int pendingLanded_ = 0;      // voxels of small pieces landed but not yet in the mesh
     bool solving_ = false;
     bool setStable_ = false;        // the overloaded set stopped changing (early check)

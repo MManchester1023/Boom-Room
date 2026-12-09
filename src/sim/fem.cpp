@@ -148,17 +148,21 @@ void FemSolver::add_element(Level& L, int x, int y, int z, uint8_t ke) {
     L.elemKe.push_back(ke);
 }
 
-void FemSolver::finish_level(Level& L) {
+void FemSolver::finish_level(Level& L, bool level0) {
     const size_t nn = L.nodeGrid.size();
     L.fixed.assign(nn, 0);
-    for (size_t n = 0; n < nn; ++n) L.fixed[n] = ((size_t(L.nodeGrid[n]) / L.gnx) % L.gny) == 0;
+    for (size_t n = 0; n < nn; ++n) {
+        L.fixed[n] = ((size_t(L.nodeGrid[n]) / L.gnx) % L.gny) == 0;
+        if (level0 && windowed_ && frozenGrid_[size_t(L.nodeGrid[n])]) L.fixed[n] = 1;
+    }
     L.elemScale.assign(L.elemNodes.size(), 0);
     L.x.assign(nn * 3, 0);
     L.b.assign(nn * 3, 0);
     L.r.assign(nn * 3, 0);
 }
 
-void FemSolver::build(const World& w, const std::vector<uint8_t>& active, ThreadPool* pool) {
+void FemSolver::build(const World& w, const std::vector<uint8_t>& active, ThreadPool* pool,
+                      const std::vector<uint8_t>* window) {
     using PClock = std::chrono::steady_clock;
     auto pms = [](PClock::time_point t) { return std::chrono::duration<double, std::milli>(PClock::now() - t).count(); };
     const auto tMesh = PClock::now();
@@ -170,17 +174,44 @@ void FemSolver::build(const World& w, const std::vector<uint8_t>& active, Thread
         levels_[0].gnx = gnx; levels_[0].gny = gny; levels_[0].gnz = gnz;
         levels_[0].nodeOfGrid.assign(gridNodes, -1);
         uGrid_.assign(gridNodes * 3, 0.f);
+        uValid_.assign(gridNodes, 0);
+        fGrid_.assign(gridNodes, 0.0);
+        uBase_.clear();
     }
     Level& L0 = levels_[0];
     // Keep the old solution as the starting guess, then forget the old mesh. Grid nodes
     // that were not in the old mesh start at zero: their stored values are stale (from
     // before they fell or failed) and far from any useful guess.
-    std::vector<uint8_t> wasIn(gridNodes, 0);
-    for (size_t n = 0; n < L0.nodeGrid.size(); ++n) wasIn[size_t(L0.nodeGrid[n])] = 1;
+    // (A window leaves the displacements of nodes outside it in the store, still valid.)
+    const bool hadBase = !uBase_.empty();
     for (size_t n = 0; n < L0.nodeGrid.size(); ++n) {
         const size_t gn = size_t(L0.nodeGrid[n]);
-        for (int d = 0; d < 3; ++d) uGrid_[gn * 3 + d] = float(u_[n * 3 + d]);
+        for (int d = 0; d < 3; ++d) uGrid_[gn * 3 + d] = float(u_[n * 3 + d] + (hadBase ? uBase_[n * 3 + d] : 0.0));
+        uValid_[gn] = 1;
         L0.nodeOfGrid[gn] = -1;
+    }
+    windowed_ = window != nullptr;
+    {
+        // A grid node is only worth keeping if some active voxel still touches it.
+        std::vector<uint8_t> touched(gridNodes, 0);
+        for (size_t v = 0; v < w.count(); ++v) {
+            if (!active[v]) continue;
+            int x, y, z;
+            w.coords(v, x, y, z);
+            for (int l = 0; l < 8; ++l) touched[size_t(x + (l & 1)) + size_t(gnx) * (size_t(y + ((l >> 1) & 1)) + size_t(gny) * size_t(z + ((l >> 2) & 1)))] = 1;
+        }
+        for (size_t g = 0; g < gridNodes; ++g)
+            if (!touched[g]) uValid_[g] = 0;
+        frozenGrid_.clear();
+        if (windowed_) {
+            frozenGrid_.assign(gridNodes, 0);
+            for (size_t v = 0; v < w.count(); ++v) {
+                if (!active[v] || (*window)[v]) continue;
+                int x, y, z;
+                w.coords(v, x, y, z);
+                for (int l = 0; l < 8; ++l) frozenGrid_[size_t(x + (l & 1)) + size_t(gnx) * (size_t(y + ((l >> 1) & 1)) + size_t(gny) * size_t(z + ((l >> 2) & 1)))] = 1;
+            }
+        }
     }
     {
         Level fresh;
@@ -192,23 +223,27 @@ void FemSolver::build(const World& w, const std::vector<uint8_t>& active, Thread
     elemVoxel_.clear();
     elemMat_.clear();
     for (size_t v = 0; v < w.count(); ++v) {
-        if (!active[v]) continue;
+        if (!active[v] || (windowed_ && !(*window)[v])) continue;
         int x, y, z;
         w.coords(v, x, y, z);
         add_element(L, x, y, z, w.mat[v]);
         elemVoxel_.push_back(int32_t(v));
         elemMat_.push_back(w.mat[v]);
     }
-    finish_level(L);
+    finish_level(L, true);
     L.elemDense.assign(L.elemNodes.size(), -1);
 
     const size_t nn = L.nodeGrid.size(), ndof = nn * 3;
     f_.assign(ndof, 0);
     u_.assign(ndof, 0);
+    uBase_.clear();
+    if (windowed_) uBase_.assign(ndof, 0);
     for (size_t n = 0; n < nn; ++n) {
         const size_t gn = size_t(L.nodeGrid[n]);
-        if (!L.fixed[n] && wasIn[gn])
-            for (int d = 0; d < 3; ++d) u_[n * 3 + d] = uGrid_[gn * 3 + d];
+        if (!uValid_[gn]) continue;
+        // Window: every node (the frozen ones too) starts from its stored value, as the base.
+        if (windowed_) for (int d = 0; d < 3; ++d) uBase_[n * 3 + d] = uGrid_[gn * 3 + d];
+        else if (!L.fixed[n]) for (int d = 0; d < 3; ++d) u_[n * 3 + d] = uGrid_[gn * 3 + d];
     }
     const double vol = double(kVoxelSize) * kVoxelSize * kVoxelSize;
     totalWeight_ = 0;
@@ -221,6 +256,41 @@ void FemSolver::build(const World& w, const std::vector<uint8_t>& active, Thread
     for (size_t i = 0; i < ndof; ++i)
         if (!L.fixed[i / 3]) fNorm_ += f_[i] * f_[i];
     fNorm_ = std::sqrt(fNorm_);
+    if (windowed_) {
+        // Judge the residual against the whole structure, not the window: same tolerance,
+        // same meaning as a full solve. (Load of every grid node of the active voxels, y only.)
+        fW_ = f_;
+        totalWeight_ = 0;
+        auto corner = [&](int x, int y, int z, int l) {
+            return size_t(x + (l & 1)) + size_t(gnx) * (size_t(y + ((l >> 1) & 1)) + size_t(gny) * size_t(z + ((l >> 2) & 1)));
+        };
+        for (size_t v = 0; v < w.count(); ++v) {
+            if (!active[v]) continue;
+            int x, y, z;
+            w.coords(v, x, y, z);
+            const double wgt = material(w.mat[v]).density * kGravity * vol;
+            totalWeight_ += wgt;
+            for (int l = 0; l < 8; ++l) fGrid_[corner(x, y, z, l)] += wgt / 8;
+        }
+        double sum = 0;
+        for (size_t v = 0; v < w.count(); ++v) {
+            if (!active[v]) continue;
+            int x, y, z;
+            w.coords(v, x, y, z);
+            for (int l = 0; l < 8; ++l) {
+                const size_t g = corner(x, y, z, l);
+                if (fGrid_[g] != 0.0) {
+                    if (((g / size_t(gnx)) % size_t(gny)) != 0) sum += fGrid_[g] * fGrid_[g];
+                    fGrid_[g] = 0.0;
+                }
+            }
+        }
+        fNorm_ = std::sqrt(sum);
+        // A window with nothing to solve (no free node) still counts as solved.
+        bool anyFree = false;
+        for (size_t n = 0; n < nn && !anyFree; ++n) anyFree = !L.fixed[n];
+        if (!anyFree) fNorm_ = 0;
+    }
     r_.assign(ndof, 0);
     z_.assign(ndof, 0);
     p_.assign(ndof, 0);
@@ -256,6 +326,17 @@ void FemSolver::build_coarse(size_t fi) {
             octant[e] = uint8_t((c[0] & 1) | ((c[1] & 1) << 1) | ((c[2] & 1) << 2));
         }
         finish_level(C);
+        if (windowed_) {
+            // A coarse node sitting on a fixed fine node (frozen boundary) is fixed too.
+            for (size_t n = 0; n < C.nodeGrid.size(); ++n) {
+                const size_t g = size_t(C.nodeGrid[n]);
+                const int gx = int(g % size_t(C.gnx)), gy = int((g / size_t(C.gnx)) % size_t(C.gny)), gz = int(g / (size_t(C.gnx) * size_t(C.gny)));
+                const int fx = 2 * gx, fy = 2 * gy, fz = 2 * gz;
+                if (fx >= F.gnx || fy >= F.gny || fz >= F.gnz) continue;
+                const int32_t fn = F.nodeOfGrid[F.grid_node(fx, fy, fz)];
+                if (fn >= 0 && F.fixed[size_t(fn)]) C.fixed[n] = 1;
+            }
+        }
         // Children of each coarse element, for the Galerkin product.
         C.childStart.assign(C.elemNodes.size() + 1, 0);
         for (int32_t p : parent) ++C.childStart[size_t(p) + 1];
@@ -350,6 +431,7 @@ void FemSolver::update_stiffness(const World& w, ThreadPool* pool) {
         const float dmg = w.damage[size_t(elemVoxel_[e])];
         L.elemScale[e] = double(material(elemMat_[e]).youngs) * kVoxelSize * std::max(1.0 - dmg, 0.01);
     }
+    if (windowed_) apply_increment();
     for (size_t l = 1; l < levels_.size(); ++l) galerkin(l, pool);
     prof_.galerkin += pms(t);
     t = PClock::now();
@@ -365,6 +447,20 @@ void FemSolver::update_stiffness(const World& w, ThreadPool* pool) {
         gpuActive_ = !empty() && fNorm_ > 0 && gpu_->upload(*this);
         prof_.upload += pms(t);
     }
+}
+
+// Windowed mesh: the unknown is the change from the stored displacements (uBase_), so the load
+// is whatever the weight leaves unbalanced by them (f = fW - K uBase). Frozen nodes carry
+// their stored displacement in uBase_ and a zero change.
+void FemSolver::apply_increment() {
+    sync_u();
+    const Level& L = levels_[0];
+    for (size_t i = 0; i < u_.size(); ++i) {
+        uBase_[i] += u_[i];
+        u_[i] = 0;
+    }
+    matvec(L, uBase_, ap_, false, nullptr, nullptr);
+    for (size_t i = 0; i < f_.size(); ++i) f_[i] = L.fixed[i / 3] ? 0 : fW_[i] - ap_[i];
 }
 
 void FemSolver::galerkin(size_t cl, ThreadPool* pool) {
@@ -824,7 +920,8 @@ void FemSolver::compute_stress(const World& w, std::vector<ElementStress>& out, 
             const auto& en = L.elemNodes[el];
             double ue[24];
             for (int l = 0; l < 8; ++l)
-                for (int d = 0; d < 3; ++d) ue[3 * l + d] = u_[size_t(en[l]) * 3 + d];
+                for (int d = 0; d < 3; ++d)
+                    ue[3 * l + d] = u_[size_t(en[l]) * 3 + d] + (uBase_.empty() ? 0.0 : uBase_[size_t(en[l]) * 3 + d]);
             double eps[6];
             for (int r = 0; r < 6; ++r) {
                 double s = 0;
@@ -858,7 +955,10 @@ std::array<double, 3> FemSolver::displacement(int gx, int gy, int gz) const {
     if (gx < 0 || gy < 0 || gz < 0 || gx >= L.gnx || gy >= L.gny || gz >= L.gnz) return {0, 0, 0};
     const int32_t n = L.nodeOfGrid[L.grid_node(gx, gy, gz)];
     if (n < 0) return {0, 0, 0};
-    return {u_[size_t(n) * 3], u_[size_t(n) * 3 + 1], u_[size_t(n) * 3 + 2]};
+    std::array<double, 3> r = {u_[size_t(n) * 3], u_[size_t(n) * 3 + 1], u_[size_t(n) * 3 + 2]};
+    if (!uBase_.empty())
+        for (int d = 0; d < 3; ++d) r[size_t(d)] += uBase_[size_t(n) * 3 + size_t(d)];
+    return r;
 }
 
 double FemSolver::ground_reaction_y() const {

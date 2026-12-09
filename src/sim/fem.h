@@ -35,7 +35,17 @@ public:
 
     // Rebuilds the mesh from the voxels flagged in `active` (per voxel, nonzero = in).
     // Keeps the previous displacements as the starting guess.
-    void build(const World& w, const std::vector<uint8_t>& active, ThreadPool* pool = nullptr);
+    //
+    // With `window` (per voxel, nonzero = in the window), only active voxels inside the window
+    // become elements (STATUS #10, local re-solve). The rest of the structure keeps the
+    // displacements of the last solve: window nodes shared with it are held fixed there, and
+    // the solver finds the change in displacement (an increment from the old solution), so a
+    // local failure costs a local solve. Needs displacements from an earlier solve to be
+    // meaningful; the caller decides when the window is a good enough approximation.
+    void build(const World& w, const std::vector<uint8_t>& active, ThreadPool* pool = nullptr,
+               const std::vector<uint8_t>* window = nullptr);
+    // True when the current mesh is a window (the stress of other voxels is not in it).
+    bool windowed() const { return windowed_; }
     // Re-reads per-voxel damage (stiffness scale) without changing the mesh.
     void update_stiffness(const World& w, ThreadPool* pool = nullptr);
     // Restarts conjugate gradients from the current displacements.
@@ -102,7 +112,9 @@ private:
     };
 
     void add_element(Level& L, int x, int y, int z, uint8_t ke);
-    void finish_level(Level& L);
+    void finish_level(Level& L, bool level0 = false);
+    // Windowed meshes: u_ holds the change from uBase_; refolds them and rebuilds f_ = fW_ - K uBase_.
+    void apply_increment();
     void build_coarse(size_t fine);
     void update_diag(Level& L);
     void matvec(const Level& L, const std::vector<double>& in, std::vector<double>& out, bool fixedRows,
@@ -128,6 +140,11 @@ private:
 
     std::vector<Level> levels_;
     std::vector<float> uGrid_;                  // warm-start store, 3 per level-0 grid node
+    std::vector<uint8_t> uValid_;               // uGrid_ holds a usable value for this grid node
+    std::vector<uint8_t> frozenGrid_;           // windowed builds: grid node shared with the frozen structure
+    std::vector<double> fGrid_;                 // scratch for the global load norm (kept all zero)
+    std::vector<double> uBase_, fW_;            // windowed meshes: base displacement and weight load
+    bool windowed_ = false;
     std::vector<double> lambdaPrev_;            // last smoother eigenvalue estimate per level
 
     std::vector<int32_t> elemVoxel_;

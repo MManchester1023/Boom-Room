@@ -1,4 +1,5 @@
 #include "sim/simulation.h"
+#include "sim/loadpath.h"
 
 #include <algorithm>
 #include <chrono>
@@ -96,9 +97,11 @@ void Simulation::step(double dt) {
     // Small landed pieces wait for a batch, a forced rebuild, or the end of the collapse.
     if (pendingLanded_ > 0 && (chunks_.empty() || pendingLanded_ >= tuning_.debrisBatchVoxels)) topologyDirty_ = true;
     if (topologyDirty_) rebuild_topology();
+    else if (stiffnessDirty_ && fem_.windowed()) rebuild_topology();  // the mesh is only a window
     else if (stiffnessDirty_) {
         const auto tb = Clock::now();
         fem_.update_stiffness(world_, &pool_);
+        prevDamage_ = world_.damage;
         fem_.restart(pool_);
         stiffnessDirty_ = false;
         begin_solve();
@@ -151,8 +154,10 @@ void Simulation::step(double dt) {
 
 int Simulation::solve(int maxIters) {
     if (topologyDirty_) rebuild_topology();
-    if (stiffnessDirty_) {
+    if (stiffnessDirty_ && fem_.windowed()) rebuild_topology();
+    else if (stiffnessDirty_) {
         fem_.update_stiffness(world_, &pool_);
+        prevDamage_ = world_.damage;
         fem_.restart(pool_);
         stiffnessDirty_ = false;
     }
@@ -198,6 +203,7 @@ void Simulation::apply_edits() {
         if (e.kind == Edit::Reset) {
             build_m1_room(world_);
             chunks_.clear();
+            dirtyAll_ = true;
             pendingLanded_ = 0;
             stats_ = Stats{};
             shockPending_ = false;
@@ -722,7 +728,105 @@ void Simulation::rebuild_topology() {
         voxelsChanged_ = true;
     }
     stats_.solidVoxels = solid;
-    fem_.build(world_, grounded, &pool_);
+    if (tuning_.weakLinkCheck) {
+        const auto tw = Clock::now();
+        WeakLinkResult wl;
+        find_weak_links(world_, grounded, wl);
+        stats_.weakLinkMs += ms_since(tw);
+        stats_.lastFlowRatio = wl.flowRatio;
+        if (!wl.fail.empty()) {
+            for (uint32_t v : wl.fail) fail_voxel(v);
+            stats_.weakLinkFails += int(wl.fail.size());
+            dirtyAll_ = true;
+            rebuild_topology();  // the cut-off part becomes debris; fewer voxels each time, so it ends
+            return;
+        }
+    }
+    // Local re-solve: if little changed since the mesh was built, solve only around the change.
+    std::vector<uint8_t> window;
+    bool useWindow = false;
+    size_t changed = 0;
+    if ((tuning_.localSolve || tuning_.skipUnchanged) && !dirtyAll_ && !fem_.empty() && prevGrounded_.size() == n &&
+        prevDamage_.size() == n) {
+        size_t groundedCount = 0;
+        int lo[3] = {1 << 30, 1 << 30, 1 << 30}, hi[3] = {-1, -1, -1};
+        std::vector<uint8_t> mark(n, 0);
+        for (size_t v = 0; v < n; ++v) {
+            groundedCount += grounded[v];
+            if (grounded[v] != prevGrounded_[v] || (grounded[v] && world_.damage[v] != prevDamage_[v])) {
+                mark[v] = 1;
+                ++changed;
+                int p[3];
+                world_.coords(v, p[0], p[1], p[2]);
+                for (int a = 0; a < 3; ++a) { lo[a] = std::min(lo[a], p[a]); hi[a] = std::max(hi[a], p[a]); }
+            }
+        }
+        if (changed == 0 && tuning_.skipUnchanged) {
+            // Nothing in the mesh differs (a piece landed on nothing that matters, a hit missed
+            // the structure): the solution stands, no rebuild.
+            ++stats_.skippedRebuilds;
+            stats_.buildMsTotal += ms_since(tb);
+            return;
+        }
+        const double cap = tuning_.windowMaxFraction * double(groundedCount);
+        if (tuning_.localSolve && changed > 0 && double(changed) <= cap && windowedRuns_ < tuning_.maxWindowedRuns &&
+            double(changedSinceFull_ + changed) <= tuning_.driftLimit * double(groundedCount)) {
+            // Grow the changed voxels by windowRadius along each axis in turn (a box around each).
+            const int R = tuning_.windowRadius;
+            const int dims[3] = {world_.nx, world_.ny, world_.nz};
+            int blo[3], bhi[3];
+            for (int a = 0; a < 3; ++a) { blo[a] = std::max(0, lo[a] - R); bhi[a] = std::min(dims[a] - 1, hi[a] + R); }
+            std::vector<uint8_t> tmp(n, 0);
+            for (int ax = 0; ax < 3; ++ax) {
+                const int a1 = (ax + 1) % 3, a2 = (ax + 2) % 3;
+                const long stride = ax == 0 ? 1 : ax == 1 ? world_.nx : long(world_.nx) * world_.ny;
+                int c[3];
+                for (c[a1] = blo[a1]; c[a1] <= bhi[a1]; ++c[a1])
+                    for (c[a2] = blo[a2]; c[a2] <= bhi[a2]; ++c[a2]) {
+                        c[ax] = blo[ax];
+                        const size_t start = world_.index(c[0], c[1], c[2]);
+                        const int len = bhi[ax] - blo[ax] + 1;
+                        int dist = 1 << 20;
+                        for (int k = 0; k < len; ++k) {  // forward
+                            const size_t v = size_t(long(start) + k * stride);
+                            dist = mark[v] ? 0 : dist + 1;
+                            if (dist <= R) tmp[v] = 1;
+                        }
+                        dist = 1 << 20;
+                        for (int k = len - 1; k >= 0; --k) {  // backward
+                            const size_t v = size_t(long(start) + k * stride);
+                            dist = mark[v] ? 0 : dist + 1;
+                            if (dist <= R) tmp[v] = 1;
+                        }
+                    }
+                mark.swap(tmp);
+                std::fill(tmp.begin(), tmp.end(), 0);
+            }
+            size_t windowCount = 0;
+            for (size_t v = 0; v < n; ++v) {
+                mark[v] = mark[v] && grounded[v];
+                windowCount += mark[v];
+            }
+            if (windowCount > 0 && double(windowCount) <= cap) {
+                window.swap(mark);
+                useWindow = true;
+                stats_.windowElements = windowCount;
+            }
+        }
+    }
+    if (useWindow) {
+        fem_.build(world_, grounded, &pool_, &window);
+        changedSinceFull_ += changed;
+        ++windowedRuns_;
+        ++stats_.windowedRebuilds;
+    } else {
+        fem_.build(world_, grounded, &pool_);
+        changedSinceFull_ = 0;
+        windowedRuns_ = 0;
+    }
+    prevGrounded_ = grounded;
+    prevDamage_ = world_.damage;
+    dirtyAll_ = false;
     fem_.restart(pool_);
     begin_solve();
     stats_.buildMsTotal += ms_since(tb);
@@ -793,20 +897,40 @@ void Simulation::check_stress() {
     stressChecked_ = true;
     fem_.compute_stress(world_, elemStress_, pool_);
     prevUtil_.swap(util_);
-    util_.assign(world_.count(), 0.f);
-    if (prevUtil_.size() != util_.size()) prevUtil_.assign(util_.size(), 0.f);
-    std::fill(s1_.begin(), s1_.end(), 0.f);
-    std::fill(s3_.begin(), s3_.end(), 0.f);
+    if (prevUtil_.size() != world_.count()) prevUtil_.assign(world_.count(), 0.f);
     int over = 0;
     float maxU = 0;
-    for (size_t e = 0; e < elemStress_.size(); ++e) {
-        const auto& s = elemStress_[e];
-        const size_t v = size_t(fem_.element_voxel(e));
-        util_[v] = s.utilization;
-        s1_[v] = s.s1;
-        s3_[v] = s.s3;
-        maxU = std::max(maxU, s.utilization);
-        if (s.utilization >= 1.f) ++over;
+    if (fem_.windowed() && prevGrounded_.size() == world_.count()) {
+        // Only the window was solved: everything else keeps its stress from the last check
+        // (zeroed once it is no longer part of the grounded structure).
+        util_ = prevUtil_;
+        for (size_t v = 0; v < util_.size(); ++v)
+            if (!prevGrounded_[v]) util_[v] = s1_[v] = s3_[v] = 0.f;
+        for (size_t e = 0; e < elemStress_.size(); ++e) {
+            const auto& s = elemStress_[e];
+            const size_t v = size_t(fem_.element_voxel(e));
+            util_[v] = s.utilization;
+            s1_[v] = s.s1;
+            s3_[v] = s.s3;
+        }
+        for (size_t v = 0; v < util_.size(); ++v)
+            if (prevGrounded_[v]) {
+                maxU = std::max(maxU, util_[v]);
+                if (util_[v] >= 1.f) ++over;
+            }
+    } else {
+        util_.assign(world_.count(), 0.f);
+        std::fill(s1_.begin(), s1_.end(), 0.f);
+        std::fill(s3_.begin(), s3_.end(), 0.f);
+        for (size_t e = 0; e < elemStress_.size(); ++e) {
+            const auto& s = elemStress_[e];
+            const size_t v = size_t(fem_.element_voxel(e));
+            util_[v] = s.utilization;
+            s1_[v] = s.s1;
+            s3_[v] = s.s3;
+            maxU = std::max(maxU, s.utilization);
+            if (s.utilization >= 1.f) ++over;
+        }
     }
     stats_.overstressed = over;
     stats_.maxUtilization = maxU;
