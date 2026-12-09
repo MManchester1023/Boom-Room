@@ -443,13 +443,13 @@ void test_rigid_straight_drop() {
 // stops happening, never settles, or ends in a very different pile, not small drift. Re-pin the
 // kExpect* values (midpoint of the two runs) when a deliberate change shifts the outcome.
 void test_room_collapse_outcome() {
-    constexpr double kExpectFailed = 6458;  // failed voxels since reset (re-pinned 2026-12-09 for #31: 5866 / 7051)
-    constexpr double kExpectSolid = 25880;  // solid voxels at the end (#31: 26589 / 25171)
-    constexpr double kExpectFloor = 16580;  // solid voxels in floor layers y = 0..1 (#31: 16720 / 16439)
-    constexpr double kExpectRest = 124;     // first step with no falling chunks for 30 steps (re-pinned 2026-12-09 for #31, balanced cracks: measured 174 rotation on, 73 off)
+    constexpr double kExpectFailed = 6538;  // failed voxels since reset (re-pinned 2026-12-09 for #30 + #31: 6024 rotation on / 7051 off)
+    constexpr double kExpectSolid = 25865;  // solid voxels at the end (26559 / 25171)
+    constexpr double kExpectFloor = 16660;  // solid voxels in floor layers y = 0..1 (16881 / 16439)
+    constexpr double kExpectRest = 181;     // first step with no falling chunks for 30 steps (re-pinned 2026-12-09 for #30 settle-before-rest + #31: 289 rotation on, 73 off)
     constexpr double kTol = 0.25;          // +/- around each expectation
-    constexpr double kTolRest = 0.6;       // wide band for the rest step: the collapse is chaotic
-    constexpr double kMaxRest = 450;       // absolute cap on the rest step
+    constexpr double kTolRest = 0.65;      // wide band for the rest step: the collapse is chaotic (0.6 -> 0.65 2026-12-09: the two runs sit at 0.6 either side)
+    constexpr double kMaxRest = 550;       // absolute cap on the rest step (was 450; #30 settling put rotation-on at 492)
     constexpr double kMaxRunSpread = 0.30; // the two runs' failed counts may differ by this much
 
     struct Out { int failed, rest, falling; size_t solid, floor; long long iterations; int lift; };
@@ -982,12 +982,78 @@ void test_hits_add_up() {
     CHECK(off.cracked == 0);
     CHECK(on.cracked >= 1 && on.landed >= 2);
 }
+// STATUS #30: a slab (8x1x4) lands on top of a pillar with its centre of mass right over the
+// pillar's edge, so it tips off. With Tuning::settleBeforeRest it may only come to rest lying
+// on a face on the floor, not frozen at an angle on the pillar's edge.
+void test_settle_before_rest() {
+    struct Run { int falling = -1, steps = 0, minY = 99, maxY = -1, stillRests = 0, capRests = 0; float tilt = 9, maxAngle = 0; size_t added = 0; };
+    auto run = [](bool settle) {
+        Simulation sim(24, 30, 16);
+        World& w = sim.world();
+        sim.tuning().tickBudgetMs = 1e9;
+        sim.tuning().impactAbsorbed = 0.f;  // no damage, no cracks
+        sim.tuning().settleBeforeRest = settle;
+        w.fill(0, 0, 0, 23, 1, 15, MAT_CONCRETE);  // floor slab y 0..1
+        w.fill(3, 2, 6, 5, 9, 9, MAT_CONCRETE);    // pillar 3x8x4, top face at y = 10
+        sim.structure_changed();
+        std::vector<char> was(w.count());
+        for (size_t v = 0; v < w.count(); ++v) was[v] = w.mat[v] != MAT_AIR;
+        w.fill(2, 11, 6, 9, 11, 9, MAT_CONCRETE);  // slab 8x1x4, x 2..9: centre of mass 0.6 m, just past the pillar edge (0.6 m)
+        sim.structure_changed();
+        Run r;
+        Simulation::Snapshot snap;
+        float lastQ[4] = {1, 0, 0, 0};
+        do {
+            sim.step(1.0 / 30.0);
+            ++r.steps;
+            sim.fetch(snap);
+            for (const DebrisPose& d : snap.debris) {
+                std::copy(d.quat, d.quat + 4, lastQ);
+                r.maxAngle = std::max(r.maxAngle, quat_angle(d.quat));
+            }
+        } while (sim.stats().fallingChunks > 0 && r.steps < 900);
+        r.falling = sim.stats().fallingChunks;
+        r.stillRests = sim.stats().restedStill;
+        r.capRests = sim.stats().restedTouchLimit + sim.stats().restedAge;
+        // Tilt of the last pose: angle between world up and the nearest local axis (0 = on a face).
+        const double qw = lastQ[0], qx = lastQ[1], qy = lastQ[2], qz = lastQ[3];
+        const double up[3] = {2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qw * qx)};  // world up in local axes (row y of R)
+        const double best = std::max({std::fabs(up[0]), std::fabs(up[1]), std::fabs(up[2])});
+        r.tilt = float(std::acos(std::min(1.0, best)));
+        for (int z = 0; z < w.nz; ++z)
+            for (int y = 0; y < w.ny; ++y)
+                for (int x = 0; x < w.nx; ++x)
+                    if (w.solid(x, y, z) && !was[w.index(x, y, z)]) {
+                        ++r.added;
+                        r.minY = std::min(r.minY, y);
+                        r.maxY = std::max(r.maxY, y);
+                    }
+        return r;
+    };
+    const Run off = run(false), on = run(true);
+    for (const Run* r : {&off, &on})
+        std::printf("    settle %s: steps %d, falling %d, rests still %d cap %d, max rotation %.2f rad, final tilt %.3f rad, "
+                    "new voxels %zu at y %d..%d\n",
+                    r == &on ? "on " : "off", r->steps, r->falling, r->stillRests, r->capRests, r->maxAngle, r->tilt, r->added,
+                    r->minY, r->maxY);
+    CHECK(on.falling == 0);
+    CHECK(on.stillRests >= 1 && on.capRests == 0);  // came to rest by physics, not by the safety cap
+    CHECK(on.maxAngle > 0.3f);                      // it did tip
+    CHECK(on.tilt < 0.1f);                          // and lies on a face
+    CHECK(on.minY == 2);                            // on the floor, off the pillar
+    CHECK(on.maxY == 2);                            // one flat layer (old rule: stood up against the pillar, y 2..10)
+    CHECK(on.added >= 32);
+}
+
 // Probe (not a test): the room collapse of test 14, run longer, with cracking off and on, twice
 // each. Run as `sim_tests probe-crack`.
 void probe_crack() {
-    for (int rep = 0; rep < (std::getenv("ONE_RUN") ? 1 : 2); ++rep)  // ONE_RUN: one run, cracking on only
+    // PROBE_REPS=n runs each case n times; PROBE_CRACK=0/1 runs only that case.
+    const int reps = std::getenv("PROBE_REPS") ? std::atoi(std::getenv("PROBE_REPS")) : 2;
+    const int only = std::getenv("PROBE_CRACK") ? std::atoi(std::getenv("PROBE_CRACK")) : -1;
+    for (int rep = 0; rep < reps; ++rep)
         for (bool crack : {false, true}) {
-            if (std::getenv("ONE_RUN") && !crack) continue;
+            if (only >= 0 && int(crack) != only) continue;
             const auto t0 = Clock::now();
             Simulation sim(128, 48, 128);
             sim.tuning().tickBudgetMs = 1e9;
@@ -996,6 +1062,10 @@ void probe_crack() {
             if (const char* e = std::getenv("OVERHANG")) sim.tuning().overhangReach = std::atoi(e);
             if (const char* e = std::getenv("CRACKACC")) sim.tuning().crackAccumulate = std::atoi(e) != 0;
             if (const char* e = std::getenv("CRACKBAL")) sim.tuning().crackBalanced = std::atoi(e) != 0;
+            if (const char* e = std::getenv("SETTLE")) sim.tuning().settleBeforeRest = std::atoi(e) != 0;
+            if (const char* e = std::getenv("SETTLE_CAP")) sim.tuning().settleMaxTouch = std::atof(e);
+            if (const char* e = std::getenv("SETTLE_SPIN")) sim.tuning().settleSpin = std::atof(e);
+            if (const char* e = std::getenv("SETTLE_SECONDS")) sim.tuning().settleSeconds = std::atof(e);
             build_m1_room(sim.world());
             sim.structure_changed();
             sim.step(0.0);
@@ -1018,6 +1088,9 @@ void probe_crack() {
                 } else if (seenFalling && ++calm == 30 && rest < 0) {
                     rest = i - 29;
                 }
+                if (std::getenv("PROBE_TRACE") && i % 30 == 29 && rest < 0)  // once a second: falling, failed, still / capped rests
+                    std::printf("    t %2d s: falling %d, failed %d, rested %d+%d\n", (i + 1) / 30, sim.stats().fallingChunks,
+                                sim.stats().failedVoxels, sim.stats().restedStill, sim.stats().restedTouchLimit + sim.stats().restedAge);
             }
             const auto& s = sim.stats();
             std::printf("crack %d run %d: cracked %d, crack-failed %d, landed pieces %d, largest landed %d, failed %d, "
@@ -1028,6 +1101,12 @@ void probe_crack() {
             std::printf("    crack parts merged %d\n", s.crackPartsMerged);
             std::printf("    subsampled pieces %d, overhang released %d voxels in %d rebuilds (%.1f ms, %d rebuilds), first release step %d\n",
                         s.subsampledPieces, s.overhangReleased, s.overhangReleases, s.overhangMs, s.rebuilds, firstOverhang);
+            const int capped = s.restedTouchLimit + s.restedAge;
+            std::printf("    rested: still %d, touch limit %d, age %d | at those caps: |v| max %.3f mean %.3f m/s, |w| max %.3f mean %.3f rad/s, largest %d voxels, not over contacts %d\n"
+                        "    contact time before rest: max %.2f s, mean %.2f s\n",
+                        s.restedStill, s.restedTouchLimit, s.restedAge, s.restCapVMax, capped ? s.restCapVSum / capped : 0.0,
+                        s.restCapWMax, capped ? s.restCapWSum / capped : 0.0, s.restCapLargest, s.restCapUnsupported,
+                        s.restTouchMax, s.restTouchSum / std::max(1, s.restedStill + capped));
         }
 }
 
@@ -1067,6 +1146,7 @@ int main(int argc, char** argv) {
         {"21 big pieces tumble as rigid bodies", test_big_pieces_tumble},
         {"22 overhangs fall first", test_overhangs_fall_first},
         {"23 hits add up and crack pieces", test_hits_add_up},
+        {"24 pieces settle before they rest", test_settle_before_rest},
     };
     int failed = 0;
     // `sim_tests 23` runs only the tests whose name starts with "23 ".

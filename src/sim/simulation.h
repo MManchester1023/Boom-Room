@@ -116,6 +116,20 @@ public:
         // #25: a piece that has touched something for this long comes to rest even if it is still
         // sliding or rolling (single voxels rolled on the floor for 10 s and kept a collapse going). Guess.
         double maxRollSeconds = 1.5;
+        // STATUS #30: a piece comes to rest only once it has been nearly still (under settleSpeed and
+        // settleSpin) for settleSeconds while touching something, with its centre of mass over the
+        // spots it touches (seen from above), so it finishes tipping or sliding first. The strong
+        // rolling friction (settleRollDamping per second) works only on a piece standing like that, so
+        // it stops rollers and rocking but does not hold up a tip over an edge. Safety cap: a piece
+        // touching something for settleMaxTouch seconds (or older than 10 s) rests anyway; counted in
+        // Stats::restedTouchLimit. false = old rule (0.2 s under 0.25 m/s and 0.8 rad/s, or
+        // maxRollSeconds of contact). All values are guesses.
+        bool settleBeforeRest = true;
+        double settleSpeed = 0.05;      // m/s
+        double settleSpin = 0.2;        // rad/s
+        double settleSeconds = 0.5;
+        double settleMaxTouch = 6.0;
+        double settleRollDamping = 8.0;
         bool crackOnLanding = true;
         double crackEnergyPerKg = 1.5;  // 10 (a 0.9 m drop) never cracked the roof, which comes down in 0.2-1 m stages (measured)
         float crackAbsorbed = 1.0f;     // 0.3 cracked too little (largest landed piece unchanged)
@@ -226,6 +240,14 @@ public:
         int bigLandLifts = 0;           // landings moved up more than 4 voxels
         int landVoxelsDropped = 0;
         long long landVoxelsIn = 0, landVoxelsOut = 0;  // voxels of resting pieces before / after writing them back      // voxels of landing pieces with no free cell nearby       // failed voxels that became flying fragments
+        // #30: rigid pieces put back in the grid, by the rule that made them rest: still for a while,
+        // touching for too long (Tuning::maxRollSeconds or settleMaxTouch), too old. For the last
+        // two, the speed (m/s) and spin (rad/s) they still had then.
+        int restedStill = 0, restedTouchLimit = 0, restedAge = 0;
+        double restCapVMax = 0, restCapVSum = 0, restCapWMax = 0, restCapWSum = 0;
+        int restCapUnsupported = 0;     // ... of those, pieces whose centre of mass was not over their contacts
+        double restTouchMax = 0, restTouchSum = 0;  // seconds in contact before resting (all rules)
+        int restCapLargest = 0;         // voxels of the biggest piece put to rest by those two caps
         int gateSkips = 0;              // rebuilds skipped by the edit gate
         int skippedRebuilds = 0;        // rebuilds skipped because nothing in the mesh had changed
         int windowedRebuilds = 0;       // rebuilds that solved only a window around the change, since reset
@@ -307,6 +329,12 @@ private:
         double crackEnergy = 0, crackCooldown = 0;
         double hitPerKg = 0;            // #31: damage total, J/kg of hits not yet spent on cracks
         double touchTime = 0;         // #25: seconds in continuous contact (rest after Tuning::maxRollSeconds)
+        // #30: which rule made it rest (1 still, 2 touch limit, 3 age), and its speed then.
+        int restReason = 0;
+        double restV = 0, restW = 0, restTouch = 0;
+        bool restSupported = false;   // centre of mass over its contacts then
+        V3 settlePos;                 // #30: pose when the current still spell began
+        Q settleQ;
         V3 crackPoint, crackNormal;
         int cracks = 0;
     };
@@ -325,6 +353,9 @@ private:
     void largest_parts(const std::vector<size_t>& voxels);  // landed-piece stats of a straight piece
     // Advances a rigid piece by dt; returns true once it has come to rest and been put back in the grid.
     bool advance_rigid(Chunk& c, double dt);
+    // #30: true if the piece's centre of mass is over the spots where it touches static voxels or
+    // the ground (horizontal hull of its contact corners).
+    bool rigid_supported(const Chunk& c) const;
     // One small step of a rigid piece; returns true if it touches something afterwards.
     bool rigid_substep(Chunk& c, double dt);
     void hit_voxel(size_t v, double energyShare);
