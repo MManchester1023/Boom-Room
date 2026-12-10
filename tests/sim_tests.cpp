@@ -1121,6 +1121,7 @@ void probe_crack() {
             if (const char* e = std::getenv("CRACKACC")) sim.tuning().crackAccumulate = std::atoi(e) != 0;
             if (const char* e = std::getenv("CRACKBAL")) sim.tuning().crackBalanced = std::atoi(e) != 0;
             if (const char* e = std::getenv("SETTLE")) sim.tuning().settleBeforeRest = std::atoi(e) != 0;
+            if (const char* e = std::getenv("KEEPSHAPE")) sim.tuning().keepRestShape = std::atoi(e) != 0;
             if (const char* e = std::getenv("SETTLE_CAP")) sim.tuning().settleMaxTouch = std::atof(e);
             if (const char* e = std::getenv("SETTLE_SPIN")) sim.tuning().settleSpin = std::atof(e);
             if (const char* e = std::getenv("SETTLE_SECONDS")) sim.tuning().settleSeconds = std::atof(e);
@@ -1156,7 +1157,8 @@ void probe_crack() {
                         int(crack), rep + 1, s.piecesCracked, s.crackFailedVoxels, s.landedPieces, s.largestLanded,
                         s.failedVoxels, s.fragmentsSpawned, rest, s.fallingChunks, solid_count(sim.world()), s.debrisMsTotal,
                         ms_since(t0), s.straightByCount, s.straightByCells, s.straightBySamples, s.largestStraight, s.largestRigid);
-            std::printf("    crack parts merged %d\n", s.crackPartsMerged);
+            std::printf("    crack parts merged %d, rest shapes kept %d (restored %d, given up %d), chunks ms %.0f, tick ms %.0f\n", s.crackPartsMerged,
+                        s.restShapes, s.restShapesRestored, s.restShapesGivenUp, s.chunksMsTotal, s.tickMsTotal);
             std::printf("    subsampled pieces %d, overhang released %d voxels in %d rebuilds (%.1f ms, %d rebuilds), first release step %d\n",
                         s.subsampledPieces, s.overhangReleased, s.overhangReleases, s.overhangMs, s.rebuilds, firstOverhang);
             const int capped = s.restedTouchLimit + s.restedAge;

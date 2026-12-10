@@ -168,6 +168,15 @@ public:
         // A resting piece is written back into the grid at the angle it came to rest at (STATUS #23),
         // instead of being turned to the nearest axis-aligned orientation. false = old snap.
         bool landKeepAngle = true;
+        // STATUS #34: a rigid piece that comes to rest keeps its own shape and exact pose for drawing
+        // (published in Snapshot::debris with resting = true); its voxels still go into the grid for
+        // collisions and loads but carry kFlagHidden. If they come loose again as a whole, the piece
+        // continues from that shape and pose instead of from the grid copy. Voxels of it that fail
+        // or move are taken off the kept shape. At most restShapeMax kept (oldest given up first,
+        // its voxels then drawn from the grid); the renderer draws up to 1024 pieces in all.
+        // false = old behaviour.
+        bool keepRestShape = true;
+        int restShapeMax = 768;
         double spreadSeconds = 0;  // OFF by default: 0.12 s costs 3x iterations and a 2.4x longer collapse in test 14 (see changelog); try 0.12 to see the ripple
         // Runaway mode (STATUS #13): while the last failure wave had at least runawayWave voxels the
         // structure is plainly collapsing, so the next solve stops after runawayIterations (instead of
@@ -231,6 +240,9 @@ public:
         int subsampledPieces = 0;       // rigid pieces whose contact corners were thinned out
         int piecesCracked = 0, crackFailedVoxels = 0;  // #27a: crack events that failed voxels, and those voxels
         int crackPartsMerged = 0;       // parts of a crack kept on the main piece (piece cap or contact cap)
+        int restShapes = 0;             // #34: rested pieces drawn with their own shape now
+        int restShapesRestored = 0;     // ... that came loose again and continued from it
+        int restShapesGivenUp = 0;      // ... dropped because restShapeMax was reached
         int landedPieces = 0, largestLanded = 0;        // pieces of 2+ voxels written back into the grid; voxels of the biggest
         int cutPiecesChecked = 0, cutFailedVoxels = 0; // #27b
         int piecesCutOff = 0;           // pieces cut off from the ground (split parts counted, fragments not)
@@ -269,6 +281,7 @@ public:
         double debrisTime = 0;           // steady_clock time (s since epoch) the debris poses were taken
     };
     static constexpr uint32_t kFlagFalling = 1;
+    static constexpr uint32_t kFlagHidden = 2;   // #34: drawn by a rested piece in Snapshot::debris, not by the grid
 
     Simulation(int nx, int ny, int nz);
     ~Simulation();
@@ -342,6 +355,22 @@ private:
         V3 crackPoint, crackNormal;
         int cracks = 0;
     };
+    // #34: a rested rigid piece kept for drawing and for coming loose again. body holds its cells,
+    // dim, com and final pose; map pairs each grid voxel written for it with the local cell it came from.
+    struct RestShape {
+        Chunk body;
+        std::vector<std::pair<size_t, int32_t>> map;
+        uint64_t order = 0;           // landing order (oldest given up first)
+        bool dirty = true;
+    };
+    std::vector<RestShape> restShapes_;
+    std::vector<int32_t> restOwner_;  // per voxel: id of the rest shape drawing it, -1 = none
+    uint64_t restOrder_ = 0;
+    void keep_rest_shape(const Chunk& c, const std::vector<std::pair<size_t, int32_t>>& written, const V3& shift);
+    void sync_rest_shapes();          // takes failed / moved voxels off the kept shapes
+    void give_up_rest_shape(size_t i);
+    // Pulls kept pieces that came loose as a whole out of c (their voxels leave the grid) into out.
+    void restore_rest_shapes(Chunk& c, std::vector<Chunk>& out);
 
     void thread_main();
     void apply_edits();
