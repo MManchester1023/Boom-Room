@@ -1,6 +1,8 @@
 // Shared helpers for the voxel ray marcher.
 
 const uint MAT_AIR = 0u, MAT_CONCRETE = 1u, MAT_STEEL = 2u, MAT_WOOD = 3u, MAT_GLASS = 4u;
+// Voxel flags byte (Snapshot::voxels bits 24-31). Must match Simulation::kFlagHidden.
+const uint FLAG_HIDDEN = 2u;
 
 // Must match src/sim/material.cpp baseColor (linear RGB).
 vec3 material_color(uint m) {

@@ -35,7 +35,13 @@ struct Hit {
     vec3 lp;        // hit point in the debris piece's local coordinates
 };
 
-uvec4 voxel_at(ivec3 c) { return imageLoad(voxels, c); }
+// Every grid read goes through here. A hidden voxel (flags byte = alpha channel) belongs to a
+// rested debris piece that is drawn from the debris list at its exact pose (STATUS #34), so it
+// reads as air for the rays, shadows and AO.
+uvec4 voxel_at(ivec3 c) {
+    uvec4 v = imageLoad(voxels, c);
+    return (v.a & FLAG_HIDDEN) != 0u ? uvec4(0u) : v;
+}
 
 // Marches from ro along rd. Glass is see-through when passGlass is set: its tint is
 // multiplied into `transmit` and the surface colour of the first pane into glassHit.

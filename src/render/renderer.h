@@ -33,9 +33,12 @@ public:
     // Rotating debris pieces drawn on top of the grid (STATUS #11); replaces the previous list.
     // Pieces beyond kMaxDebris, or past the cell budget, are not drawn.
     void set_debris(const std::vector<DebrisPose>& debris);
-    static constexpr int kMaxDebris = 256;
-    static constexpr uint32_t kDebrisHeaderWords = 6400;     // count + per-piece headers (24 words each)
-    static constexpr uint32_t kDebrisCellWords = 1u << 21;   // cells of all pieces together
+    // Rested pieces stay in the list too (STATUS #34), so a big collapse can hold several hundred.
+    static constexpr int kMaxDebris = 1024;
+    static constexpr uint32_t kDebrisHeaderWords = 4 + 24 * kMaxDebris;  // count + per-piece headers (24 words each)
+    // Cells of all pieces together (bounding boxes, air included): 2M words = 8 MB per frame,
+    // ~45x the intact room's solid voxels.
+    static constexpr uint32_t kDebrisCellWords = 1u << 21;
 
     // Window path. Returns false when the swapchain must be recreated.
     bool draw_frame(const View& view, ImDrawData* ui);

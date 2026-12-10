@@ -294,10 +294,35 @@ int run_selftest(const char* outPath, bool validation) {
                         "\"mask_diff_fraction\": %.4f, \"debris_pass\": %s},\n",
                      baseline, upFrac, roFrac, cuX, cuY, crX, crY, nEither ? double(nDiff) / double(nEither) : 0.0, pass ? "true" : "false");
         renderer.set_debris({});
+
+        // Hidden voxels (STATUS #34): a 4x4x4 concrete block where the piece was must show when
+        // plain and render exactly like the empty world when every voxel carries the hidden flag.
+        constexpr uint32_t kHidden = 2;  // Simulation::kFlagHidden
+        std::vector<uint32_t> block(size_t(kNX) * kNY * kNZ, 0u);
+        auto fill_block = [&](uint32_t word) {
+            for (int z = 58; z < 62; ++z)
+                for (int y = 3; y < 7; ++y)
+                    for (int x = 88; x < 92; ++x) block[size_t(x) + size_t(kNX) * (size_t(y) + size_t(kNY) * z)] = word;
+        };
+        std::vector<uint8_t> pxV, pxH;
+        fill_block(uint32_t(MAT_CONCRETE));
+        renderer.set_voxels(block);
+        renderer.render_offscreen(dv, dw, dh, pxV);
+        fill_block(uint32_t(MAT_CONCRETE) | (kHidden << 24));
+        renderer.set_voxels(block);
+        renderer.render_offscreen(dv, dw, dh, pxH);
+        size_t nV = 0, nH = 0;
+        for (size_t i = 0; i < np; ++i) {
+            if (differs(pxV, base, i)) ++nV;
+            if (differs(pxH, base, i)) ++nH;
+        }
+        const double visFrac = double(nV) / double(np), hidFrac = double(nH) / double(np);
+        std::fprintf(f, "  \"hidden_voxels\": {\"plain_changed_fraction\": %.5f, \"hidden_changed_fraction\": %.5f, \"hidden_pass\": %s},\n",
+                     visFrac, hidFrac, visFrac > 0.001 && nH == 0 ? "true" : "false");
     }
 
     {
-        // Debris cost measurement: same intact-room frame with 0/32/128/256 synthetic pieces in
+        // Debris cost measurement: same intact-room frame with 0/32/128/256/512/1024 synthetic pieces in
         // front of the camera. Wall time around render_offscreen (submit + wait + readback) and the
         // renderer's existing GPU timestamps.
         Camera pcam;
@@ -310,7 +335,7 @@ int run_selftest(const char* outPath, bool validation) {
         std::mt19937 rng(12345);
         auto rnd = [&](float a, float b) { return a + (b - a) * (rng() / 4294967296.0f); };
         std::vector<DebrisPose> all;
-        for (int i = 0; i < 256; ++i) {
+        for (int i = 0; i < 1024; ++i) {
             DebrisPose dp;
             dp.id = uint32_t(i + 1);
             dp.dim[0] = 1 + int(rng() % 3); dp.dim[1] = 1 + int(rng() % 3); dp.dim[2] = 1 + int(rng() % 3);
@@ -324,7 +349,7 @@ int run_selftest(const char* outPath, bool validation) {
             all.push_back(dp);
         }
         const uint32_t pw = 1280, ph = 720;
-        for (int n : {0, 32, 128, 256}) {
+        for (int n : {0, 32, 128, 256, 512, 1024}) {
             renderer.set_debris(std::vector<DebrisPose>(all.begin(), all.begin() + n));
             std::vector<double> wall, gpu;
             for (int i = 0; i < 5 + 40; ++i) {
