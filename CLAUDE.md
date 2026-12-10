@@ -62,8 +62,8 @@ General rules for any project. Project-specific rules go in a section at the end
   `docs/completed.md`; `docs/CREDITS.md` for new assets; commit and push, with the detail in the commit
   message. Then the short end-of-work reply (above).
 
-- **Guard hook** (`~/.claude/guard.py`): before any other tool call, read this file with the Read tool and
-  write the one-line `CLAUDE.md ack <token>: <summary>` it asks for. Editing CLAUDE.md asks for a new ack.
+- **Guard hook** (`~/.claude/guard.py`): before any other tool call, read this file with the Read tool.
+  Editing CLAUDE.md makes it unread again.
 
 ## This project
 

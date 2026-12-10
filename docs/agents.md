@@ -19,7 +19,7 @@ It works alongside the subagents, which do small, well-defined jobs.
 5. What to report back.
 
 ## Rules for subagents
-- Read `CLAUDE.md` first (the guard hook asks for it and for a one-line ack).
+- Read `CLAUDE.md` first (the guard hook blocks other tools until it is read).
 - Edit only the files named in the brief. If another file needs changing, stop and report it.
 - No new dependencies, downloaded assets or tools unless the brief allows them.
 - Never edit build output or generated files by hand.
