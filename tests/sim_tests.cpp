@@ -1045,6 +1045,196 @@ void test_settle_before_rest() {
     CHECK(on.added >= 32);
 }
 
+// STATUS #34: a landed rigid piece stays a drawn shape at its exact final pose (no pop), its grid
+// voxels carry kFlagHidden, and if its support goes it continues as the same piece.
+void test_rest_shapes() {
+    struct Scene {
+        Simulation sim{24, 40, 16};
+        std::vector<char> was;
+        explicit Scene(bool keep) {
+            World& w = sim.world();
+            Simulation::Tuning& t = sim.tuning();
+            t.tickBudgetMs = 1e9;
+            t.crackOnLanding = false;
+            t.impactAbsorbed = 0.f;
+            t.overhangReach = 0;
+            t.keepRestShape = keep;
+            w.fill(0, 0, 0, 23, 1, 15, MAT_CONCRETE);   // floor slab y 0..1
+            w.fill(4, 2, 7, 5, 5, 10, MAT_CONCRETE);    // tall support, top face y = 6
+            w.fill(10, 2, 7, 11, 3, 10, MAT_CONCRETE);  // low support, top face y = 4
+            sim.structure_changed();
+            sim.step(1.0 / 30.0);
+            was.assign(w.count(), 0);
+            for (size_t v = 0; v < w.count(); ++v) was[v] = w.mat[v] != MAT_AIR;
+            w.fill(3, 14, 8, 12, 15, 9, MAT_CONCRETE);  // block 10x2x2 over both supports
+            sim.structure_changed();
+        }
+    };
+    struct Landed {
+        int steps = 0;
+        DebrisPose last;  // last pose seen while moving
+        bool haveLast = false;
+    };
+    auto settle = [](Scene& sc, Landed& r, Simulation::Snapshot& snap) {
+        do {
+            sc.sim.step(1.0 / 30.0);
+            ++r.steps;
+            sc.sim.fetch(snap);
+            for (const DebrisPose& d : snap.debris)
+                if (!d.resting) {
+                    r.last = d;
+                    r.haveLast = true;
+                }
+        } while (sc.sim.stats().fallingChunks > 0 && r.steps < 900);
+        sc.sim.step(1.0 / 30.0);
+        sc.sim.fetch(snap);
+    };
+    auto cell_count = [](const DebrisPose& d) {
+        size_t n = 0;
+        if (d.cells)
+            for (uint32_t c : *d.cells) n += (c & 0xffu) != 0;
+        return n;
+    };
+    // Tilt of a pose: angle between world up and the nearest local axis (0 = lying on a face).
+    auto tilt_of = [](const float q[4]) {
+        const double qw = q[0], qx = q[1], qy = q[2], qz = q[3];
+        const double up[3] = {2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qw * qx)};
+        return std::acos(std::min(1.0, std::max({std::fabs(up[0]), std::fabs(up[1]), std::fabs(up[2])})));
+    };
+
+    // --- keepRestShape on: land, check pose and flags ---
+    Scene on(true);
+    World& w = on.sim.world();
+    Simulation::Snapshot snap;
+    Landed r;
+    settle(on, r, snap);
+    CHECK(on.sim.stats().fallingChunks == 0);
+    CHECK(on.sim.stats().restShapes == 1);
+    CHECK(snap.debris.size() == 1);
+    CHECK(r.haveLast);
+    size_t keptCells = 0;
+    int keptId = -1;
+    if (!snap.debris.empty()) {
+        const DebrisPose& d = snap.debris[0];
+        keptCells = cell_count(d);
+        keptId = d.id;
+        const double tilt = tilt_of(d.quat);
+        double dist = 1e9, dq = 0;
+        if (r.haveLast) {
+            dist = std::sqrt(std::pow(double(d.pos[0]) - r.last.pos[0], 2) + std::pow(double(d.pos[1]) - r.last.pos[1], 2) +
+                             std::pow(double(d.pos[2]) - r.last.pos[2], 2));
+            dq = std::fabs(d.quat[0] * r.last.quat[0] + d.quat[1] * r.last.quat[1] + d.quat[2] * r.last.quat[2] +
+                           d.quat[3] * r.last.quat[3]);
+        }
+        std::printf("    rested after %d steps: id %d, resting %d, cells %zu, tilt %.3f rad, shift from last moving pose %.3f voxels, "
+                    "quat dot %.5f (last moving id %d)\n",
+                    r.steps, d.id, d.resting ? 1 : 0, keptCells, tilt, dist, dq, r.last.id);
+        CHECK(d.resting);
+        CHECK(tilt > 0.05);  // not lying on a face
+        CHECK(dist < 1.0);   // no pop
+        CHECK(dq > 0.999);
+    }
+    // Hidden flags: every voxel the piece added carries kFlagHidden, nothing else does.
+    size_t added = 0, addedHidden = 0, oldHidden = 0;
+    for (size_t v = 0; v < w.count(); ++v) {
+        const bool hidden = ((snap.voxels[v] >> 24) & Simulation::kFlagHidden) != 0;
+        if (w.mat[v] != MAT_AIR && !on.was[v]) {
+            ++added;
+            addedHidden += hidden;
+        } else if (hidden) {
+            ++oldHidden;
+        }
+    }
+    std::printf("    grid voxels written by the piece %zu, hidden among them %zu, hidden elsewhere %zu\n", added, addedHidden,
+                oldHidden);
+    CHECK(added > 0);
+    CHECK(addedHidden == added);
+    CHECK(oldHidden == 0);
+
+    // --- remove the supports: it falls again as the same piece ---
+    w.fill(4, 2, 7, 5, 5, 10, MAT_AIR);
+    w.fill(10, 2, 7, 11, 3, 10, MAT_AIR);
+    on.sim.structure_changed();
+    int steps2 = 0;
+    bool sameId = false;
+    size_t movingCells = 0;
+    for (; steps2 < 900; ++steps2) {
+        on.sim.step(1.0 / 30.0);
+        on.sim.fetch(snap);
+        for (const DebrisPose& d : snap.debris)
+            if (!d.resting && d.id == keptId) {
+                if (!sameId) movingCells = cell_count(d);
+                sameId = true;
+            }
+        if (sameId && on.sim.stats().fallingChunks == 0) break;
+    }
+    on.sim.step(1.0 / 30.0);
+    on.sim.fetch(snap);
+    bool allResting = true;
+    for (const DebrisPose& d : snap.debris) allResting = allResting && d.resting;
+    std::printf("    after removing supports: restored %d, same id moving %d, cells %zu (kept %zu), falling %d, pieces %zu, "
+                "kept now %d, given up %d, steps %d\n",
+                on.sim.stats().restShapesRestored, sameId ? 1 : 0, movingCells, keptCells, on.sim.stats().fallingChunks,
+                snap.debris.size(), on.sim.stats().restShapes, on.sim.stats().restShapesGivenUp, steps2);
+    CHECK(on.sim.stats().restShapesRestored == 1);
+    CHECK(sameId);
+    CHECK(movingCells == keptCells);
+    CHECK(on.sim.stats().fallingChunks == 0);
+    CHECK(allResting);
+
+    // --- failing a voxel of a rested piece takes cells off the kept shape ---
+    {
+        Scene dm(true);
+        Landed r3;
+        Simulation::Snapshot s3;
+        settle(dm, r3, s3);
+        const size_t before = s3.debris.empty() ? 0 : cell_count(s3.debris[0]);
+        int hx = -1, hy = -1, hz = -1;  // hidden voxel nearest the piece's centre of mass
+        if (!s3.debris.empty()) {
+            const DebrisPose& d = s3.debris[0];
+            double best = 1e9;
+            World& dw = dm.sim.world();
+            for (int z = 0; z < dw.nz; ++z)
+                for (int y = 0; y < dw.ny; ++y)
+                    for (int x = 0; x < dw.nx; ++x) {
+                        if (!((s3.voxels[dw.index(x, y, z)] >> 24) & Simulation::kFlagHidden)) continue;
+                        const double dd = std::pow(x + 0.5 - d.pos[0], 2) + std::pow(y + 0.5 - d.pos[1], 2) + std::pow(z + 0.5 - d.pos[2], 2);
+                        if (dd < best) {
+                            best = dd;
+                            hx = x;
+                            hy = y;
+                            hz = z;
+                        }
+                    }
+        }
+        const float h = kVoxelSize;
+        dm.sim.damage_sphere((hx + 0.5f) * h, (hy + 0.5f) * h, (hz + 0.5f) * h, 0.6f * h, 1000.f);
+        for (int i = 0; i < 20; ++i) dm.sim.step(1.0 / 30.0);
+        dm.sim.fetch(s3);
+        size_t after = 0;
+        for (const DebrisPose& d : s3.debris) after += cell_count(d);
+        std::printf("    damage on voxel (%d,%d,%d): failed voxels %d, kept cells %zu -> %zu, pieces %zu\n", hx, hy, hz,
+                    dm.sim.stats().failedVoxels, before, after, s3.debris.size());
+        CHECK(dm.sim.stats().failedVoxels > 0);
+        CHECK(after < before);
+    }
+
+    // --- keepRestShape off: nothing kept, nothing hidden ---
+    {
+        Scene off(false);
+        Landed r4;
+        Simulation::Snapshot s4;
+        settle(off, r4, s4);
+        size_t hidden = 0;
+        for (uint32_t v : s4.voxels) hidden += ((v >> 24) & Simulation::kFlagHidden) ? 1 : 0;
+        std::printf("    keepRestShape off: restShapes %d, hidden voxels %zu, debris %zu\n", off.sim.stats().restShapes, hidden,
+                    s4.debris.size());
+        CHECK(off.sim.stats().fallingChunks == 0);
+        CHECK(off.sim.stats().restShapes == 0);
+        CHECK(hidden == 0);
+    }
+}
+
 // Probe (not a test), STATUS #32: the M1 room shot up (roof holes and wall breaches, 4 fixed
 // layouts), run 20 s with the overhang rule off and on. Roof left = static steel and wood voxels at
 // y >= 32. Run as `sim_tests probe-shots`.
@@ -1211,6 +1401,7 @@ int main(int argc, char** argv) {
         {"22 overhangs fall first", test_overhangs_fall_first},
         {"23 hits add up and crack pieces", test_hits_add_up},
         {"24 pieces settle before they rest", test_settle_before_rest},
+        {"25 rested pieces keep their shape", test_rest_shapes},
     };
     int failed = 0;
     // `sim_tests 23` runs only the tests whose name starts with "23 ".
