@@ -237,7 +237,7 @@ void test_m1_room() {
     CHECK(rel_err(r, w) < 0.005);
 }
 
-// The GPU solve (design.md Â§13.5) against the CPU one on the M1 room: same stresses to well
+// The GPU solve (docs/design.md Â§13.5) against the CPU one on the M1 room: same stresses to well
 // inside the solver tolerance. Skipped when there is no usable GPU.
 void test_gpu_matches_cpu() {
     std::string why;

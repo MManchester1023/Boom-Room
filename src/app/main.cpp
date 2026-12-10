@@ -60,7 +60,7 @@ void ray_dir(const Camera& cam, float ndcX, float ndcY, float aspect, float dir[
     for (int i = 0; i < 3; ++i) dir[i] /= len;
 }
 
-// Budgets from design.md §13.2 (ms per frame).
+// Budgets from docs/design.md §13.2 (ms per frame).
 void timing_row(const char* name, double ms, double budget) {
     const bool over = budget > 0 && ms > budget;
     if (over) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.35f, 0.35f, 1));

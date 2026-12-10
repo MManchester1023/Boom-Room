@@ -1,5 +1,5 @@
 #version 460
-// Load-path solve on the GPU (design.md §13.5): the conjugate-gradient iterations of
+// Load-path solve on the GPU (docs/design.md §13.5): the conjugate-gradient iterations of
 // FemSolver, preconditioned by the same multigrid V-cycle. Mixed precision: the CG
 // vectors, the level-0 product A p and all sums are 64-bit (K u cancels about 1e4 to 1, so
 // floats there drift); the V-cycle, which only has to be a rough inverse, is 32-bit.

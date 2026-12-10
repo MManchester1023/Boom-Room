@@ -16,7 +16,7 @@ class GpuFem;
 // V-cycle (Chebyshev smoothing, Galerkin coarse levels), warm-started from the last solution so a local change only
 // needs a short re-solve.
 //
-// This is the load-path system of design.md §5.2: load reaches the ground through the
+// This is the load-path system of docs/design.md §5.2: load reaches the ground through the
 // stiffness of the structure, so beams, cantilevers and arches carry load sideways,
 // and a voxel fails when its stress exceeds its material's strength.
 class FemSolver {

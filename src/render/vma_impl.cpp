@@ -1,4 +1,4 @@
-// Vulkan Memory Allocator implementation unit (third-party, MIT; see CREDITS.md).
+// Vulkan Memory Allocator implementation unit (third-party, MIT; see docs/CREDITS.md).
 #define VMA_IMPLEMENTATION
 #define VMA_STATIC_VULKAN_FUNCTIONS 1
 #define VMA_DYNAMIC_VULKAN_FUNCTIONS 0

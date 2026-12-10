@@ -28,5 +28,5 @@ struct Material {
     float impactEnergy;     // J of impact energy that destroys one voxel (guess, STATUS #11)
 };
 
-// Starting values are textbook-typical numbers, not tuned (design.md §4).
+// Starting values are textbook-typical numbers, not tuned (docs/design.md §4).
 const Material& material(uint8_t id);

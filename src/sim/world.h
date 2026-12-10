@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <vector>
 
-constexpr float kVoxelSize = 0.1f;  // metres (design.md §13.1)
+constexpr float kVoxelSize = 0.1f;  // metres (docs/design.md §13.1)
 constexpr float kGravity = 9.81f;   // m/s^2
 
 // Dense voxel grid. Y is up; y = 0 rests on the fixed ground plane.
@@ -31,6 +31,6 @@ struct World {
     void fill(int x0, int y0, int z0, int x1, int y1, int z1, uint8_t m);
 };
 
-// The M1 test room (design.md §12, M1): concrete slab and walls, glass windows,
+// The M1 test room (docs/design.md §12, M1): concrete slab and walls, glass windows,
 // steel lintel and roof beams, wood roof deck.
 void build_m1_room(World& w);

@@ -2119,7 +2119,7 @@ void Simulation::checkpoint() {
 }
 
 void Simulation::check_stress() {
-    // A voxel fails when the load it carries exceeds its strength (design.md §5.2). All
+    // A voxel fails when the load it carries exceeds its strength (docs/design.md §5.2). All
     // overloaded voxels fail together, then the structure is solved
     // again so their load moves to the neighbours, which may fail in the next wave.
     const auto tsc = Clock::now();

@@ -1,6 +1,6 @@
 ﻿# STATUS
 
-Open items, most important first. Numbers are stable IDs, not ranks. Finished items move to `changelog.md` (✔ #N).
+Open items, most important first. Numbers are stable IDs, not ranks. Finished items move to `completed.md`, with a ✔ #N line in `changelog.md`.
 
 | # | Item | Needs from owner |
 |---|---|---|

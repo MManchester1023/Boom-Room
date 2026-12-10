@@ -5,7 +5,7 @@
 
 class FemSolver;
 
-// The load-path solve on the GPU (design.md §13.5): FemSolver's conjugate-gradient
+// The load-path solve on the GPU (docs/design.md §13.5): FemSolver's conjugate-gradient
 // iterations and multigrid V-cycle run as Vulkan compute kernels (shaders/fem.comp) in
 // 32-bit floats, on a compute queue of the sim's own Vulkan device. The mesh, multigrid
 // levels and smoother settings are still built on the CPU by FemSolver and uploaded after
