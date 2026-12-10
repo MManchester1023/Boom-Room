@@ -3,6 +3,8 @@
 #include <imgui.h>
 #include <imgui_impl_vulkan.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -72,8 +74,21 @@ void Renderer::init(VkContext& ctx, int nx, int ny, int nz) {
     cpci.stage.module = mod;
     cpci.stage.pName = "main";
     cpci.layout = layout_;
-    VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipeline_));
+    // Two variants of the shader (specialization constant 0, DEBRIS_LOOP): debris through the
+    // coarse grid of piece lists, and the old every-piece loop. Separate pipelines because
+    // keeping both paths in one shader costs ~0.25 ms a frame even with no debris.
+    const VkSpecializationMapEntry sme{0, 0, sizeof(VkBool32)};
+    for (int loop = 0; loop < 2; ++loop) {
+        const VkBool32 value = loop ? VK_TRUE : VK_FALSE;
+        const VkSpecializationInfo si{1, &sme, sizeof(value), &value};
+        cpci.stage.pSpecializationInfo = &si;
+        VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, loop ? &pipelineLoop_ : &pipeline_));
+    }
     vkDestroyShaderModule(dev, mod, nullptr);
+    // The grid's cell table must fit the list budget; otherwise always use the loop.
+    const uint32_t nCells = uint32_t((nx + kDebrisCoarse - 1) / kDebrisCoarse) * uint32_t((ny + kDebrisCoarse - 1) / kDebrisCoarse) *
+                            uint32_t((nz + kDebrisCoarse - 1) / kDebrisCoarse);
+    gridFits_ = nCells + 1 + uint32_t(kMaxDebris) <= kDebrisListWords;
 
     VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -114,7 +129,7 @@ void Renderer::init(VkContext& ctx, int nx, int ny, int nz) {
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         VK_CHECK(vkCreateSemaphore(dev, &sci, nullptr, &f.acquired));
         f.staging = create_buffer(voxelBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
-        f.debris = create_buffer(VkDeviceSize(kDebrisHeaderWords + kDebrisCellWords) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+        f.debris = create_buffer(VkDeviceSize(kDebrisHeaderWords + kDebrisListWords + kDebrisCellWords) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
         std::memset(f.debris.mapped, 0, kDebrisHeaderWords * 4);
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dai.descriptorPool = descPool_;
@@ -234,16 +249,23 @@ void Renderer::set_debris(const std::vector<DebrisPose>& debris) { debris_ = deb
 
 // Writes the debris pieces into this frame's buffer: word 0 = count; from word 4, 24 words per
 // piece (position, cell offset, three rows of the world -> local rotation with the grid size
-// beside them, centre of mass, bounding radius); the pieces' cells follow the header block.
+// beside them, centre of mass, bounding radius). After the headers, the coarse grid of piece
+// lists: word 1 = its start (0 = none), word 2 = number of "loose" pieces, tested by every ray
+// (not wholly inside the grid, or past the list budget). The pieces' cells follow at
+// kDebrisHeaderWords + kDebrisListWords.
 void Renderer::write_debris(Frame& f) {
     uint32_t* w = static_cast<uint32_t*>(f.debris.mapped);
     auto fl = [](float x) { uint32_t u; std::memcpy(&u, &x, 4); return u; };
-    uint32_t count = 0, cellWord = kDebrisHeaderWords;
+    const int cx = (nx_ + kDebrisCoarse - 1) / kDebrisCoarse, cy = (ny_ + kDebrisCoarse - 1) / kDebrisCoarse,
+              cz = (nz_ + kDebrisCoarse - 1) / kDebrisCoarse;
+    const uint32_t nCells = uint32_t(cx) * cy * cz;
+    boxes_.clear();
+    uint32_t count = 0, cellWord = kDebrisHeaderWords + kDebrisListWords;
     for (const DebrisPose& d : debris_) {
         if (count >= uint32_t(kMaxDebris) || !d.cells) break;
         const uint32_t n = uint32_t(d.cells->size());
         if (n != uint32_t(d.dim[0]) * uint32_t(d.dim[1]) * uint32_t(d.dim[2])) continue;
-        if (cellWord + n > kDebrisHeaderWords + kDebrisCellWords) break;
+        if (cellWord + n > kDebrisHeaderWords + kDebrisListWords + kDebrisCellWords) break;
         std::memcpy(w + cellWord, d.cells->data(), size_t(n) * 4);
         // Rotation local -> world from the quaternion; the shader needs its transpose (world -> local).
         const float qw = d.quat[0], qx = d.quat[1], qy = d.quat[2], qz = d.quat[3];
@@ -262,10 +284,71 @@ void Renderer::write_debris(Frame& f) {
             h[4 + row * 4 + 3] = uint32_t(d.dim[row]);
         }
         h[16] = fl(d.com[0]); h[17] = fl(d.com[1]); h[18] = fl(d.com[2]); h[19] = fl(radius);
+        // World box of the piece's local grid, in coarse cells: lo xyz, hi xyz; lo x = -1 = loose.
+        std::array<int, 6> b{};
+        bool inside = true;
+        for (int i = 0; i < 3; ++i) {
+            float c = d.pos[i], e = 0.02f;
+            for (int j = 0; j < 3; ++j) {
+                c += R[i * 3 + j] * (float(d.dim[j]) * 0.5f - d.com[j]);
+                e += std::fabs(R[i * 3 + j]) * float(d.dim[j]) * 0.5f;
+            }
+            const int lim = i == 0 ? cx : (i == 1 ? cy : cz);
+            const float lo = std::floor((c - e) / float(kDebrisCoarse)), hi = std::floor((c + e) / float(kDebrisCoarse));
+            if (!(lo >= 0.f) || !(hi < float(lim))) { inside = false; continue; }  // also catches NaN
+            b[i] = int(lo);
+            b[3 + i] = int(hi);
+        }
+        if (!inside) b[0] = -1;
+        boxes_.push_back(b);
         cellWord += n;
         ++count;
     }
     w[0] = count;
+
+    // Coarse grid: counting sort of (cell, piece) pairs, built in list_ and then copied (the
+    // mapped buffer is write-combined: reading it back is slow). Layout from listBase: nCells + 1
+    // start offsets into the index list, then the index list: the loose pieces first, then each
+    // cell's pieces.
+    const uint32_t listBase = kDebrisHeaderWords;
+    w[3] = 0;
+    if (!gridFits_) {
+        w[1] = 0;  // grid too large for the list budget: record_scene uses the loop pipeline
+        w[2] = 0;
+    } else {
+        list_.assign(nCells + 1, 0u);
+        uint32_t* start = list_.data();
+        const uint32_t budget = kDebrisListWords - (nCells + 1) - uint32_t(kMaxDebris);
+        uint32_t total = 0, loose = 0;
+        auto cell = [&](int x, int y, int z) { return uint32_t(x) + uint32_t(cx) * (uint32_t(y) + uint32_t(cy) * uint32_t(z)); };
+        for (auto& b : boxes_) {
+            if (b[0] >= 0) {
+                const uint32_t k = uint32_t(b[3] - b[0] + 1) * uint32_t(b[4] - b[1] + 1) * uint32_t(b[5] - b[2] + 1);
+                if (total + k > budget) b[0] = -1;
+                else total += k;
+            }
+            if (b[0] < 0) { ++loose; continue; }
+            for (int z = b[2]; z <= b[5]; ++z)
+                for (int y = b[1]; y <= b[4]; ++y)
+                    for (int x = b[0]; x <= b[3]; ++x) ++start[cell(x, y, z) + 1];
+        }
+        start[0] = loose;
+        for (uint32_t c = 0; c < nCells; ++c) start[c + 1] += start[c];
+        fillPos_.assign(start, start + nCells);
+        list_.resize(nCells + 1 + loose + total);
+        uint32_t* idx = list_.data() + nCells + 1;
+        uint32_t nl = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& b = boxes_[i];
+            if (b[0] < 0) { idx[nl++] = i; continue; }
+            for (int z = b[2]; z <= b[5]; ++z)
+                for (int y = b[1]; y <= b[4]; ++y)
+                    for (int x = b[0]; x <= b[3]; ++x) idx[fillPos_[cell(x, y, z)]++] = i;
+        }
+        w[1] = listBase;
+        w[2] = loose;
+        std::memcpy(w + listBase, list_.data(), list_.size() * 4);
+    }
     vmaFlushAllocation(ctx_->allocator, f.debris.alloc, 0, VK_WHOLE_SIZE);
 }
 
@@ -323,7 +406,7 @@ void Renderer::record_scene(VkCommandBuffer cmd, const View& v, Frame& frame, ui
     pc.view[0] = v.labView;
 
     vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, queries_, queryBase);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v.debrisLoop || !gridFits_ ? pipelineLoop_ : pipeline_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &frame.set, 0, nullptr);
     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, (output_.extent.width + 7) / 8, (output_.extent.height + 7) / 8, 1);
@@ -472,6 +555,7 @@ void Renderer::shutdown() {
     destroy_image(voxels_);
     vkDestroyQueryPool(dev, queries_, nullptr);
     vkDestroyPipeline(dev, pipeline_, nullptr);
+    vkDestroyPipeline(dev, pipelineLoop_, nullptr);
     vkDestroyPipelineLayout(dev, layout_, nullptr);
     vkDestroyDescriptorPool(dev, descPool_, nullptr);
     vkDestroyDescriptorSetLayout(dev, setLayout_, nullptr);

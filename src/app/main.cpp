@@ -297,7 +297,6 @@ int run_selftest(const char* outPath, bool validation) {
 
         // Hidden voxels (STATUS #34): a 4x4x4 concrete block where the piece was must show when
         // plain and render exactly like the empty world when every voxel carries the hidden flag.
-        constexpr uint32_t kHidden = 2;  // Simulation::kFlagHidden
         std::vector<uint32_t> block(size_t(kNX) * kNY * kNZ, 0u);
         auto fill_block = [&](uint32_t word) {
             for (int z = 58; z < 62; ++z)
@@ -308,7 +307,7 @@ int run_selftest(const char* outPath, bool validation) {
         fill_block(uint32_t(MAT_CONCRETE));
         renderer.set_voxels(block);
         renderer.render_offscreen(dv, dw, dh, pxV);
-        fill_block(uint32_t(MAT_CONCRETE) | (kHidden << 24));
+        fill_block(uint32_t(MAT_CONCRETE) | (Simulation::kFlagHidden << 24));
         renderer.set_voxels(block);
         renderer.render_offscreen(dv, dw, dh, pxH);
         size_t nV = 0, nH = 0;
@@ -349,8 +348,15 @@ int run_selftest(const char* outPath, bool validation) {
             all.push_back(dp);
         }
         const uint32_t pw = 1280, ph = 720;
-        for (int n : {0, 32, 128, 256, 512, 1024}) {
-            renderer.set_debris(std::vector<DebrisPose>(all.begin(), all.begin() + n));
+        auto pct = [](std::vector<double> v, double p) {
+            std::sort(v.begin(), v.end());
+            return v[size_t(p * double(v.size() - 1) + 0.5)];
+        };
+        // Each case with the coarse grid of piece lists ("grid") and with the old every-piece loop
+        // ("loop"); "behind" = the same pieces squeezed into the strip behind the camera (no ray reaches them).
+        auto run = [&](const char* label, int n, const std::vector<DebrisPose>& pieces, bool loop) {
+            renderer.set_debris(pieces);
+            pv.debrisLoop = loop;
             std::vector<double> wall, gpu;
             for (int i = 0; i < 5 + 40; ++i) {
                 const auto a = Clock::now();
@@ -358,14 +364,30 @@ int run_selftest(const char* outPath, bool validation) {
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - a).count();
                 if (i >= 5) { wall.push_back(ms); gpu.push_back(renderer.gpu_ms()); }
             }
-            auto pct = [](std::vector<double> v, double p) {
-                std::sort(v.begin(), v.end());
-                return v[size_t(p * double(v.size() - 1) + 0.5)];
-            };
-            std::printf("debris_perf pieces %d: median %.3f ms per frame, p95 %.3f ms (wall, 1280x720 offscreen incl. readback); gpu median %.3f ms, p95 %.3f ms\n",
-                        n, pct(wall, 0.5), pct(wall, 0.95), pct(gpu, 0.5), pct(gpu, 0.95));
+            std::printf("debris_perf %s pieces %d %s: median %.3f ms per frame, p95 %.3f ms (wall, 1280x720 offscreen incl. readback); gpu median %.3f ms, p95 %.3f ms\n",
+                        label, n, loop ? "loop" : "grid", pct(wall, 0.5), pct(wall, 0.95), pct(gpu, 0.5), pct(gpu, 0.95));
             std::fflush(stdout);
+        };
+        for (int n : {0, 32, 128, 256, 512, 1024}) {
+            const std::vector<DebrisPose> pieces(all.begin(), all.begin() + n);
+            run("front", n, pieces, true);
+            run("front", n, pieces, false);
         }
+        std::vector<DebrisPose> behind = all;
+        for (DebrisPose& d : behind) d.pos[2] = 4.f + (d.pos[2] - 45.f) * 0.4f;  // z 4..24, inside the grid, camera at z=30 looking +z
+        run("behind", 1024, behind, true);
+        run("behind", 1024, behind, false);
+        // The grid must not change the picture: 1024 pieces, both paths, pixel by pixel.
+        std::vector<uint8_t> pxLoop, pxGrid;
+        renderer.set_debris(all);
+        pv.debrisLoop = true;
+        renderer.render_offscreen(pv, pw, ph, pxLoop);
+        pv.debrisLoop = false;
+        renderer.render_offscreen(pv, pw, ph, pxGrid);
+        size_t nDiff = 0;
+        for (size_t i = 0; i < size_t(pw) * ph; ++i)
+            if (std::memcmp(&pxLoop[i * 4], &pxGrid[i * 4], 4) != 0) ++nDiff;
+        std::fprintf(f, "  \"debris_grid\": {\"pixels_differing_from_loop\": %zu, \"grid_pass\": %s},\n", nDiff, nDiff == 0 ? "true" : "false");
         renderer.set_debris({});
     }
 
