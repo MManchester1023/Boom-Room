@@ -501,9 +501,12 @@ int main(int argc, char** argv) {
         FILE* statLog = nullptr;
         if (const char* lp = std::getenv("BOOM_LOG")) {
             statLog = std::fopen(lp, "w");
-            if (statLog) std::fprintf(statLog, "t_s worst_frame_ms failed falling debris tick_ms rebuilds stiff_updates stress_checks iterations max_util\n");
+            if (statLog) std::fprintf(statLog, "t_s worst_frame_ms failed falling debris tick_ms rebuilds stiff_updates stress_checks iterations max_util sim_busy_pct\n");
         }
         double logNext = 0, worstFrame = 0;
+        // STATUS #33: tick_ms is only the last tick before the line (ticks swing from ~0.1 to 450 ms),
+        // so each line also has the sim thread's busy share over its window: tick time / wall time.
+        double logPrevT = 0, logPrevTickTotal = 0;
         // Debris smoothing between sim snapshots (STATUS #26a); BOOM_NO_SMOOTH=1 turns it off.
         const char* ns = std::getenv("BOOM_NO_SMOOTH");
         const bool smoothDebris = !(ns && ns[0] == '1');
@@ -562,9 +565,13 @@ int main(int argc, char** argv) {
                 const double t = std::chrono::duration<double>(now - start).count();
                 if (t >= logNext) {
                     const auto& st = snap.stats;
-                    std::fprintf(statLog, "%.2f %.1f %d %d %zu %.1f %d %d %d %lld %.3f\n", t, worstFrame, st.failedVoxels, st.fallingChunks,
+                    const double busyMs = st.tickMsTotal - logPrevTickTotal;  // negative after a reset (R)
+                    const double busy = (t > logPrevT && busyMs > 0) ? 100.0 * busyMs / ((t - logPrevT) * 1000.0) : 0.0;
+                    logPrevT = t;
+                    logPrevTickTotal = st.tickMsTotal;
+                    std::fprintf(statLog, "%.2f %.1f %d %d %zu %.1f %d %d %d %lld %.3f %.0f\n", t, worstFrame, st.failedVoxels, st.fallingChunks,
                                  snap.debris.size(), st.tickMs, st.rebuilds, st.stiffUpdates, st.stressChecks, st.totalIterations,
-                                 double(st.maxUtilization));
+                                 double(st.maxUtilization), busy);
                     std::fflush(statLog);
                     worstFrame = 0;
                     logNext = t + 0.1;

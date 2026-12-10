@@ -12,7 +12,8 @@ Logs folder: tools\playtest_logs\  (should be git-ignored; .gitignore is not edi
 The summary is also written next to the log as <log>.summary.txt.
 
 Log format: header line, then one line per 100 ms:
-  t_s worst_frame_ms failed falling debris tick_ms rebuilds stiff_updates stress_checks iterations max_util
+  t_s worst_frame_ms failed falling debris tick_ms rebuilds stiff_updates stress_checks iterations max_util [sim_busy_pct]
+(sim_busy_pct is an optional 12th column; old logs have 11.)
 Collapse event: starts when 'failed' rises while no event is open; ends when nothing has failed
 and falling==0 for 2 s. A drop in 'failed' (room reset with R) re-baselines the counters and
 closes any open event.
@@ -38,6 +39,10 @@ function Get-Summary([string]$logPath) {
             failed = [int64]$p[2]; falling = [int64]$p[3]; debris = [int64]$p[4]
             rebuilds = [int64]$p[6]; stiff = [int64]$p[7]
         }
+        # optional 12th column (sim_busy_pct); absent in old logs
+        $busy = $null
+        if ($p.Count -ge 12) { $bd = 0.0; if ([double]::TryParse($p[11], [System.Globalization.NumberStyles]::Float, $inv, [ref]$bd)) { $busy = $bd } }
+        Add-Member -InputObject $r -NotePropertyName busy -NotePropertyValue $busy
         [void]$rows.Add($r)
     }
     if ($rows.Count -eq 0) { [void]$out.Add("No data lines in $logPath"); return $out }
@@ -92,6 +97,7 @@ function Get-Summary([string]$logPath) {
         $t0 = $lines[0].t; $t1 = $lines[$lines.Count - 1].t
         $vox = 0; $bursts = 0; $pk = 0; $pd = 0; $ww = 0.0; $st = 0; $stf = 0; $rb = 0
         $prevB = $null; $maxPause = 0.0
+        $busyVals = New-Object System.Collections.ArrayList
         foreach ($l in $lines) {
             $vox += $l.dF
             if ($l.dF -gt 0) {
@@ -104,10 +110,18 @@ function Get-Summary([string]$logPath) {
             if ($l.worst -gt $ww) { $ww = $l.worst }
             if ($l.worst -gt 33) { $stf++ }
             $st += $l.dS; $rb += $l.dR
+            if ($l.falling -gt 0 -and $null -ne $l.busy) { [void]$busyVals.Add([double]$l.busy) }
         }
         $share = 100.0 * $stf / $lines.Count
         [void]$out.Add(("Event {0}: start {1:F1}s, duration {2:F1}s, failed {3}, bursts {4}, longest pause {5:F1}s" -f $n, $t0, ($t1 - $t0), $vox, $bursts, $maxPause))
         [void]$out.Add(("   peak falling {0}, peak debris {1}, worst frame {2:F1} ms, stutter (>33 ms) {3:F0}% of lines, stiff_updates {4}, rebuilds {5}" -f $pk, $pd, $ww, $share, $st, $rb))
+        if ($busyVals.Count -gt 0) {
+            $sb = @($busyVals | Sort-Object)
+            $c = $sb.Count
+            if ($c % 2 -eq 1) { $med = $sb[($c - 1) / 2] } else { $med = ($sb[$c / 2 - 1] + $sb[$c / 2]) / 2.0 }
+            $p90 = $sb[[int][math]::Ceiling(0.9 * $c) - 1]
+            [void]$out.Add(("   sim busy while falling: median {0:F0}%, p90 {1:F0}%" -f $med, $p90))
+        }
     }
     if ($n -eq 0) { [void]$out.Add("No collapse events found.") }
 

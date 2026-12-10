@@ -4,6 +4,7 @@ Finished STATUS items, newest first, moved here from `STATUS.md` (rows up to 202
 
 | # | Item | Finished |
 |---|---|---|
+| 33 | Slower sim step while pieces fall: log sampling, not a regression; log now records sim busy share | 2026-12-09 |
 | 34 | Rested pieces keep their exact shape | 2026-12-09 |
 | 32 | Overhang rule keeps roof the stress solve would hold | 2026-12-09 |
 | 30 | Pieces settle physically before they turn static | 2026-12-09 |
