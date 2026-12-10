@@ -1741,11 +1741,15 @@ void Simulation::rebuild_topology() {
     ++stats_.rebuilds;
 }
 
-// STATUS #24: unsupported overhangs fall first. Marks which grounded voxels are held:
-//  1. a column of grounded solid straight down to the bottom layer (or landed rubble) holds;
-//  2. along each row in x and in z, a voxel within overhangReach of a held voxel in the same solid
-//     run, or with held voxels on both sides of it (a span, left to the stress solve), is held;
-//  3. a voxel resting on a held voxel, or hanging from one, is held.
+// STATUS #24, #32: unsupported overhangs fall first. Marks which grounded voxels are held up:
+//  anchored = a column of grounded solid straight down to the bottom layer (or landed rubble);
+//             a voxel in a row (x or z) with anchored voxels on both sides in the same solid run
+//             (a span: left to the stress solve); a voxel resting on or hanging from an anchored one.
+//  held     = anchored, or within overhangReach of an anchored voxel along its row, or resting on /
+//             hanging from a held one. Only anchored voxels support others along rows, so overhangs
+//             cannot chain. Repeated until nothing new is anchored (#32: roof held by beams or by a
+//             span the other way, and strips beside holes, were cut loose when only wall columns
+//             counted as support).
 // Then grounded is redone from the bottom layer through held voxels only; what drops out falls.
 void Simulation::release_overhangs(std::vector<uint8_t>& grounded) {
     const auto t0 = Clock::now();
@@ -1753,48 +1757,63 @@ void Simulation::release_overhangs(std::vector<uint8_t>& grounded) {
     const size_t n = world_.count();
     if (rubble_.size() != n) rubble_.assign(n, 0);
     auto at = [&](int x, int y, int z) { return world_.index(x, y, z); };
-    std::vector<uint8_t> col(n, 0), held(n, 0);
+    std::vector<uint8_t> anc(n, 0), held(n, 0);
     for (int y = 0; y < NY; ++y)
         for (int z = 0; z < NZ; ++z)
             for (int x = 0; x < NX; ++x) {
                 const size_t v = at(x, y, z);
-                if (grounded[v]) col[v] = (y == 0 || rubble_[v] || col[at(x, y - 1, z)]) ? 1 : 0;
+                if (grounded[v] && (y == 0 || rubble_[v] || anc[at(x, y - 1, z)])) anc[v] = held[v] = 1;
             }
     const int R = tuning_.overhangReach, INF = 1 << 29;
     std::vector<int> fwd(size_t(std::max(NX, NZ)));
-    for (int axis = 0; axis < 2; ++axis) {  // rows along x, then along z
-        const int len = axis == 0 ? NX : NZ, other = axis == 0 ? NZ : NX;
-        for (int y = 0; y < NY; ++y)
-            for (int o = 0; o < other; ++o) {
-                auto cell = [&](int k) { return axis == 0 ? at(k, y, o) : at(o, y, k); };
-                int d = INF;
-                for (int k = 0; k < len; ++k) {
-                    const size_t v = cell(k);
-                    d = !grounded[v] ? INF : col[v] ? 0 : (d >= INF ? INF : d + 1);
-                    fwd[size_t(k)] = d;
+    int it = 0;
+    for (; it < tuning_.overhangMaxPasses; ++it) {
+        size_t added = 0;
+        for (int axis = 0; axis < 2; ++axis) {  // rows along x, then along z
+            const int len = axis == 0 ? NX : NZ, other = axis == 0 ? NZ : NX;
+            for (int y = 0; y < NY; ++y)
+                for (int o = 0; o < other; ++o) {
+                    auto cell = [&](int k) { return axis == 0 ? at(k, y, o) : at(o, y, k); };
+                    int d = INF;
+                    for (int k = 0; k < len; ++k) {
+                        const size_t v = cell(k);
+                        d = !grounded[v] ? INF : anc[v] ? 0 : (d >= INF ? INF : d + 1);
+                        fwd[size_t(k)] = d;
+                    }
+                    d = INF;
+                    for (int k = len - 1; k >= 0; --k) {
+                        const size_t v = cell(k);
+                        d = !grounded[v] ? INF : anc[v] ? 0 : (d >= INF ? INF : d + 1);
+                        if (!grounded[v] || anc[v]) continue;
+                        const int f = fwd[size_t(k)];
+                        if (f < INF && d < INF) {  // a span: anchored on both sides
+                            anc[v] = held[v] = 1;
+                            ++added;
+                        } else if (std::min(f, d) <= R) {
+                            held[v] = 1;
+                        }
+                    }
                 }
-                d = INF;
-                for (int k = len - 1; k >= 0; --k) {
-                    const size_t v = cell(k);
-                    d = !grounded[v] ? INF : col[v] ? 0 : (d >= INF ? INF : d + 1);
+        }
+        for (int y = 1; y < NY; ++y)  // resting on an anchored / held voxel
+            for (int z = 0; z < NZ; ++z)
+                for (int x = 0; x < NX; ++x) {
+                    const size_t v = at(x, y, z), b = at(x, y - 1, z);
                     if (!grounded[v]) continue;
-                    const int f = fwd[size_t(k)];
-                    if ((f < INF && d < INF) || std::min(f, d) <= R) held[v] = 1;
+                    if (!anc[v] && anc[b]) { anc[v] = held[v] = 1; ++added; }
+                    else if (!held[v] && held[b]) held[v] = 1;
                 }
-            }
+        for (int y = NY - 2; y >= 0; --y)  // hanging from one
+            for (int z = 0; z < NZ; ++z)
+                for (int x = 0; x < NX; ++x) {
+                    const size_t v = at(x, y, z), a = at(x, y + 1, z);
+                    if (!grounded[v]) continue;
+                    if (!anc[v] && anc[a]) { anc[v] = held[v] = 1; ++added; }
+                    else if (!held[v] && held[a]) held[v] = 1;
+                }
+        if (added == 0) break;
     }
-    for (int y = 1; y < NY; ++y)  // resting on a held voxel
-        for (int z = 0; z < NZ; ++z)
-            for (int x = 0; x < NX; ++x) {
-                const size_t v = at(x, y, z);
-                if (grounded[v] && !held[v] && held[at(x, y - 1, z)]) held[v] = 1;
-            }
-    for (int y = NY - 2; y >= 0; --y)  // hanging from one
-        for (int z = 0; z < NZ; ++z)
-            for (int x = 0; x < NX; ++x) {
-                const size_t v = at(x, y, z);
-                if (grounded[v] && !held[v] && held[at(x, y + 1, z)]) held[v] = 1;
-            }
+    stats_.overhangMaxPasses = std::max(stats_.overhangMaxPasses, it + 1);
     size_t dropped = 0;
     for (size_t v = 0; v < n; ++v) dropped += (grounded[v] && !held[v]) ? 1 : 0;
     if (dropped > 0) {

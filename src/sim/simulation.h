@@ -82,6 +82,9 @@ public:
         // a row with support at both ends is a span and is left to the stress solve, as is
         // anything resting on or hanging from a held voxel. 10 = 1 m, a guess. 0 = off.
         int overhangReach = 10;
+        // #32: passes that spread anchoring through spans and beams (each ~6 ms on the M1 room;
+        // stops early once nothing new is anchored). Guess.
+        int overhangMaxPasses = 6;
         bool localSolve = false;  // off: a window freezes the far field, which hides cascades (changelog)
         // Skip the rebuild and re-solve when the grounded voxels and their damage are exactly
         // what the current mesh was built from (exact, not an approximation).
@@ -218,6 +221,7 @@ public:
         int overhangReleased = 0;       // voxels cut loose by the overhang rule (#24)
         int overhangReleases = 0;       // rebuilds where it cut something loose
         double overhangMs = 0;          // time spent in it
+        int overhangMaxPasses = 0;      // most passes one check needed (#32)
         double weakLinkMs = 0;          // time spent in it
         double lastFlowRatio = 1;       // carried / total weight at the last check
         int fragmentsSpawned = 0;

@@ -1045,6 +1045,64 @@ void test_settle_before_rest() {
     CHECK(on.added >= 32);
 }
 
+// Probe (not a test), STATUS #32: the M1 room shot up (roof holes and wall breaches, 4 fixed
+// layouts), run 20 s with the overhang rule off and on. Roof left = static steel and wood voxels at
+// y >= 32. Run as `sim_tests probe-shots`.
+void probe_shots() {
+    for (int layout = 0; layout < 4; ++layout)
+        for (int reach : {0, 10}) {
+            const auto t0 = Clock::now();
+            Simulation sim(128, 48, 128);
+            sim.tuning().tickBudgetMs = 1e9;
+            sim.tuning().overhangReach = reach;
+            build_m1_room(sim.world());
+            sim.structure_changed();
+            sim.step(0.0);
+            sim.step(0.0);
+            uint32_t r = 12345u + uint32_t(layout) * 7919u;
+            auto rnd = [&r]() { r = r * 1664525u + 1013904223u; return float(r >> 8) / float(1u << 24); };
+            std::string shots;
+            for (int k = 0; k < 8; ++k) {
+                float x, y, z;
+                if (k < 5) {  // roof
+                    x = 2.4f + 7.6f * rnd(); z = 2.4f + 7.6f * rnd(); y = 3.55f;
+                } else {      // a wall, low to high
+                    const int wall = int(rnd() * 4.f);
+                    const float along = 2.4f + 7.6f * rnd();
+                    y = 0.4f + 2.8f * rnd();
+                    x = wall == 0 ? 2.1f : wall == 1 ? 10.3f : along;
+                    z = wall == 2 ? 2.1f : wall == 3 ? 10.3f : along;
+                }
+                const float rad = 0.4f + 0.4f * rnd();
+                sim.damage_sphere(x, y, z, rad, 3.0f);  // damage falls off with distance: 3 fails the inner 2/3 of the radius
+                char b[64];
+                std::snprintf(b, sizeof b, " (%.1f %.1f %.1f r%.1f)", x, y, z, rad);
+                shots += b;
+            }
+            auto roof = [&]() {
+                size_t n = 0;
+                const World& w = sim.world();
+                for (int z = 0; z < 128; ++z)
+                    for (int y = 32; y < 48; ++y)
+                        for (int x = 0; x < 128; ++x) {
+                            const size_t v = w.index(x, y, z);
+                            n += (w.mat[v] && w.chunk[v] < 0) ? 1 : 0;
+                        }
+                return n;
+            };
+            const size_t roofBefore = roof();
+            int firstRelease = -1;
+            for (int i = 0; i < 600; ++i) {
+                sim.step(1.0 / 30.0);
+                if (firstRelease < 0 && sim.stats().overhangReleased > 0) firstRelease = i;
+            }
+            const auto& s = sim.stats();
+            if (reach == 0) std::printf("layout %d shots:%s\n", layout, shots.c_str());
+            std::printf("  layout %d reach %2d: roof left %zu of %zu, released %d in %d rebuilds (first step %d), failed %d, falling %d, rule %.1f ms in %d rebuilds, max passes %d (%.0f ms)\n",
+                        layout, reach, roof(), roofBefore, s.overhangReleased, s.overhangReleases, firstRelease, s.failedVoxels,
+                        s.fallingChunks, s.overhangMs, s.rebuilds, s.overhangMaxPasses, ms_since(t0));
+        }
+}
 // Probe (not a test): the room collapse of test 14, run longer, with cracking off and on, twice
 // each. Run as `sim_tests probe-crack`.
 void probe_crack() {
@@ -1118,6 +1176,10 @@ struct Test {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "probe-shots") {
+        probe_shots();
+        return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "probe-crack") {
         probe_crack();
         return 0;
