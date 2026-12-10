@@ -94,3 +94,11 @@ Stats log: 1 collapse (15,241 voxels failed over 52 s, longest pause 2.9 s), up 
 | # | Note | Current state from the code | Proposed fix | Needs from owner |
 |---|---|---|---|---|
 | 1 | Pieces pop into place when they become solid after falling, and pop again when they move again. | A rigid piece is drawn smoothly at its exact pose while it moves. When it comes to rest, `land_rigid` writes it into the voxel grid: its pose is snapped to whole voxels (up to 5 cm), its tilt becomes a staircase of axis-aligned voxels (`landKeepAngle` keeps the angle but not the smooth faces), and it can be moved up to 4 voxels to a free spot. The renderer then draws it as part of the static world instead. If it moves again (its support fails, or a cut frees it), it becomes a new rigid piece built from those grid voxels, axis-aligned, so it starts from the staircase shape, not the shape and angle it had. (Not checked: whether the swap between the debris mesh and the world mesh also shows a frame with both or neither.) | (a) Keep each rested piece's own shape and exact pose for drawing: the grid still gets its voxels for collisions and loads, but those voxels are hidden and the piece is drawn as it lay; if it moves again it continues from its stored shape and pose. Voxels of it that get damaged or fail are removed from the stored shape too. Fixes both pops; more work (renderer + sim bookkeeping). (b) Cheaper: blend over ~0.2 s from the moving piece to the grid version, and back when it moves again. The shape still changes, just not in one frame. | ✔ (a) built 2026-12-09 (changelog) |
+
+## Round 10 — 2026-12-09 (general look, after the engine/game split, commit d6a69df; no stats log)
+
+Mat: the game looks really good and performs really well; he is happy with where it is.
+
+| # | Note | Current state from the code | Proposed fix | Needs from owner |
+|---|---|---|---|---|
+| 1 | Looks really good and performs really well. | No open bug behind it. Two open items it may answer: #21 (collapses looked clunky; last asked for a fresh look) and #33 (sim step ~3x slower while pieces fall, seen in the round 8 log, never measured). | Close #21 if big collapses no longer look clunky. Keep #33 as a measurement-only item, or drop it if it is not noticeable in play. | Does this close #21, and can #33 go? |
