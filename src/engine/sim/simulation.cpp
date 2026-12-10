@@ -538,7 +538,7 @@ void Simulation::damage_sphere(float cx, float cy, float cz, float radius, float
     edits_.push_back({Edit::Damage, cx, cy, cz, radius, amount});
 }
 
-void Simulation::reset_room() {
+void Simulation::reset_scene() {
     std::lock_guard lk(editMu_);
     edits_.push_back({Edit::Reset, 0, 0, 0, 0, 0});
 }
@@ -783,7 +783,8 @@ void Simulation::apply_edits() {
     }
     for (const Edit& e : edits) {
         if (e.kind == Edit::Reset) {
-            build_m1_room(world_);
+            world_.clear();
+            if (sceneBuilder_) sceneBuilder_(world_);
             chunks_.clear();
             rubble_.assign(world_.count(), 0);
             restShapes_.clear();

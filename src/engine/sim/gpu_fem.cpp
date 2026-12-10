@@ -550,8 +550,9 @@ bool GpuFem::upload(const FemSolver& s) {
         return o;
     };
     d.lv.assign(levels.size(), {});
-    d.ke = alloc(MAT_COUNT * 576);
-    d.keD = alloc(MAT_COUNT * 576 * 2);
+    const size_t nKe = s.ke_.size();  // one per registered material
+    d.ke = alloc(nKe * 576);
+    d.keD = alloc(nKe * 576 * 2);
     d.scaleD = alloc(L0.elemNodes.size() * 2);
     d.scratchD = alloc(L0.elemNodes.size() * 24 * 2);
     size_t maxNe = 0;
@@ -655,8 +656,8 @@ bool GpuFem::upload(const FemSolver& s) {
     };
     auto puti = [&](int32_t o, size_t i, int32_t v) { std::memcpy(&img[size_t(o) + i], &v, 4); };
     auto putd = [&](int32_t o, size_t i, double v) { std::memcpy(&img[size_t(o) + 2 * i], &v, 8); };
-    use(d.ke, size_t(MAT_COUNT) * 576);
-    use(d.keD, size_t(MAT_COUNT) * 576 * 2);
+    use(d.ke, nKe * 576);
+    use(d.keD, nKe * 576 * 2);
     use(d.scaleD, L0.elemNodes.size() * 2);
     use(d.u, d.ndof * 2);
     use(d.f, d.ndof * 2);
@@ -685,7 +686,7 @@ bool GpuFem::upload(const FemSolver& s) {
             std::memset(&img[size_t(G.ellVal)], 0, kEllSlots * G.nn * 9 * 4);  // unused slots stay zero
         }
     }
-    for (int m = 0; m < MAT_COUNT; ++m)
+    for (size_t m = 0; m < nKe; ++m)
         for (size_t i = 0; i < 576; ++i) {
             putf(d.ke, size_t(m) * 576 + i, s.ke_[size_t(m)][i]);
             putd(d.keD, size_t(m) * 576 + i, s.ke_[size_t(m)][i]);

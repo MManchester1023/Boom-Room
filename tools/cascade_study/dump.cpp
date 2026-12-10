@@ -9,6 +9,8 @@
 #include <string>
 
 #include "core/thread_pool.h"
+#include "game/materials.h"
+#include "game/scenes.h"
 #include "sim/material.h"
 #include "sim/simulation.h"
 
@@ -16,6 +18,7 @@ using Clock = std::chrono::steady_clock;
 static double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 int main(int argc, char** argv) {
+    register_game_materials();
     const std::string dir = argv[1];
     const int seed0 = std::atoi(argv[2]), count = std::atoi(argv[3]);
     ThreadPool pool(0);

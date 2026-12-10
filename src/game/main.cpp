@@ -17,7 +17,9 @@
 #include <cstring>
 #include <string>
 
-#include "app/camera.h"
+#include "game/camera.h"
+#include "game/materials.h"
+#include "game/scenes.h"
 #include "render/debris_smooth.h"
 #include "render/renderer.h"
 #include "render/vk_context.h"
@@ -126,7 +128,7 @@ void draw_lab_panel(UiState& ui, Simulation& sim, const Simulation::Snapshot& sn
     if (ImGui::CollapsingHeader("Damage tool", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::SliderFloat("Radius (m)", &ui.brushRadius, 0.05f, 1.0f, "%.2f");
         ImGui::SliderFloat("Strength (/s)", &ui.brushStrength, 0.5f, 20.f, "%.1f");
-        if (ImGui::Button("Reset room (R)")) sim.reset_room();
+        if (ImGui::Button("Reset room (R)")) sim.reset_scene();
     }
     ImGui::Separator();
     ImGui::TextDisabled("RMB drag: look   WASD/QE: move   Shift: fast");
@@ -457,6 +459,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--novsync")) vsync = false;
         else if (!std::strcmp(argv[i], "--selftest") && i + 1 < argc) selftest = argv[++i];
     }
+    register_game_materials();  // before any Simulation or Renderer
     try {
         if (selftest) return run_selftest(selftest, validation);
 
@@ -482,7 +485,8 @@ int main(int argc, char** argv) {
         renderer.init_imgui();
 
         Simulation sim(kNX, kNY, kNZ);
-        sim.reset_room();
+        sim.set_scene(build_m1_room);
+        sim.reset_scene();
         sim.start();
 
         Camera cam;
@@ -534,7 +538,7 @@ int main(int argc, char** argv) {
                     else if (e.key.key == SDLK_1) { ui.mode = 1; ui.labView = 0; }
                     else if (e.key.key == SDLK_2) { ui.mode = 1; ui.labView = 1; }
                     else if (e.key.key == SDLK_3) { ui.mode = 1; ui.labView = 2; }
-                    else if (e.key.key == SDLK_R) sim.reset_room();
+                    else if (e.key.key == SDLK_R) sim.reset_scene();
                     else if (e.key.key == SDLK_ESCAPE) running = false;
                     break;
                 default: break;

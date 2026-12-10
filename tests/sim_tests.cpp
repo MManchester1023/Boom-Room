@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "core/thread_pool.h"
+#include "game/materials.h"
+#include "game/scenes.h"
 #include "sim/fem.h"
 #include "sim/gpu_fem.h"
 #include "sim/material.h"
@@ -1369,6 +1371,7 @@ struct Test {
 }  // namespace
 
 int main(int argc, char** argv) {
+    register_game_materials();  // the tests build with Boom Room's materials and room
     if (argc > 1 && std::string(argv[1]) == "probe-shots") {
         probe_shots();
         return 0;

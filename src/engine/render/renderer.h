@@ -26,6 +26,7 @@ public:
         float sunDir[3] = {0.45f, 0.80f, 0.30f};
     };
 
+    // Register the game's materials (set_materials) first: their looks are built into the shader here.
     void init(VkContext& ctx, int nx, int ny, int nz);
     void init_imgui();          // after ImGui::CreateContext and the SDL3 backend
     void shutdown();

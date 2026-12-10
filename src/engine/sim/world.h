@@ -9,7 +9,7 @@ constexpr float kGravity = 9.81f;   // m/s^2
 // Dense storage is enough for M1's single room; sparse storage comes with bigger maps.
 struct World {
     int nx = 0, ny = 0, nz = 0;
-    std::vector<uint8_t> mat;      // MaterialId per voxel
+    std::vector<uint8_t> mat;      // material id per voxel (0 = air)
     std::vector<float> damage;     // 0 = intact, 1 = failed
     std::vector<int32_t> chunk;    // -1 = static; otherwise id of the falling chunk
 
@@ -30,7 +30,3 @@ struct World {
     // Fills the box [x0,x1] x [y0,y1] x [z0,z1] (inclusive).
     void fill(int x0, int y0, int z0, int x1, int y1, int z1, uint8_t m);
 };
-
-// The M1 test room (docs/design.md §12, M1): concrete slab and walls, glass windows,
-// steel lintel and roof beams, wood roof deck.
-void build_m1_room(World& w);

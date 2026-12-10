@@ -77,7 +77,7 @@ bool trace_grid(vec3 ro, vec3 rd, bool passGlass, out Hit h, inout vec3 transmit
         for (int i = 0; i < maxSteps; ++i) {
             uvec4 v = voxel_at(cell);
             if (v.r != MAT_AIR) {
-                bool glass = v.r == MAT_GLASS && passGlass;
+                bool glass = material_transparent(v.r) && passGlass;
                 if (!glass) {
                     h.t = t; h.cell = cell; h.normal = n; h.v = v;
                     return true;
@@ -292,11 +292,11 @@ vec3 shade_art(Hit h, vec3 ro, vec3 rd) {
         uint m = h.v.r;
         albedo = material_color(m);
         // Per-voxel and sub-voxel noise so materials read as textured, not flat.
-        float amp = m == MAT_CONCRETE ? 0.10 : (m == MAT_WOOD ? 0.12 : 0.05);
+        float amp = material_noise(m);
         float nv = hash3(h.cell) - 0.5;
         float ns = hash3(ivec3(floor(hp * 4.0))) - 0.5;
         albedo *= 1.0 + amp * nv + amp * 0.6 * ns;
-        if (m == MAT_WOOD) albedo *= 0.93 + 0.07 * sin((hp.x + 0.3 * sin(hp.z * 0.7)) * 9.0);
+        if (material_wood_grain(m)) albedo *= 0.93 + 0.07 * sin((hp.x + 0.3 * sin(hp.z * 0.7)) * 9.0);
         vec2 uv; ivec3 t1, t2;
         face_frame(h.normal, hp, h.cell, uv, t1, t2);
         ao = h.chunk >= 0 ? 0.8 : face_ao(h.cell, h.normal, uv, t1, t2);

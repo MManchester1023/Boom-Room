@@ -107,8 +107,9 @@ void unit_stiffness(double nu, std::array<double, 24 * 24>& k) {
 }  // namespace
 
 FemSolver::FemSolver() {
-    ke_.resize(MAT_COUNT);
-    for (int m = 1; m < MAT_COUNT; ++m) unit_stiffness(material(uint8_t(m)).poisson, ke_[m]);
+    // One unit stiffness per registered material (the game registers them before this runs).
+    ke_.resize(size_t(material_count()));
+    for (int m = 1; m < material_count(); ++m) unit_stiffness(material(uint8_t(m)).poisson, ke_[m]);
     // Child corner l of octant o sits at (o + l) / 2 in parent cell units, per axis.
     for (int o = 0; o < 8; ++o)
         for (int l = 0; l < 8; ++l)
@@ -925,8 +926,8 @@ int FemSolver::iterate(int maxIters, double tol, ThreadPool& pool) {
 void FemSolver::compute_stress(const World& w, std::vector<ElementStress>& out, ThreadPool& pool) const {
     sync_u();
     out.resize(elemVoxel_.size());
-    double dmat[MAT_COUNT][6][6];
-    for (int m = 1; m < MAT_COUNT; ++m) elasticity(material(uint8_t(m)).poisson, dmat[m]);
+    double dmat[kMaxMaterials][6][6];
+    for (int m = 1; m < material_count(); ++m) elasticity(material(uint8_t(m)).poisson, dmat[m]);
     (void)w;
     const Level& L = levels_[0];
     pool.parallel_for(elemVoxel_.size(), [&](size_t b, size_t e, unsigned) {

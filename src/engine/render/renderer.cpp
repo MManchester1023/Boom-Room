@@ -1,5 +1,7 @@
 #include "render/renderer.h"
 
+#include "sim/material.h"
+
 #include <imgui.h>
 #include <imgui_impl_vulkan.h>
 
@@ -77,10 +79,38 @@ void Renderer::init(VkContext& ctx, int nx, int ny, int nz) {
     // Two variants of the shader (specialization constant 0, DEBRIS_LOOP): debris through the
     // coarse grid of piece lists, and the old every-piece loop. Separate pipelines because
     // keeping both paths in one shader costs ~0.25 ms a frame even with no debris.
-    const VkSpecializationMapEntry sme{0, 0, sizeof(VkBool32)};
+    // The other constants carry the registered materials' looks (common.glsl): 1 and 2 bit masks
+    // of the transparent and wood-grain materials, 3 the material count, then 7 floats for each
+    // material i at ids 8 + 7i: art RGB, surface noise, lab RGB.
+    std::vector<VkSpecializationMapEntry> sme;
+    std::vector<uint32_t> spec;
+    auto add = [&](uint32_t id, uint32_t value) {
+        sme.push_back({id, uint32_t(spec.size() * 4), 4});
+        spec.push_back(value);
+    };
+    auto addf = [&](uint32_t id, float value) {
+        uint32_t bits;
+        std::memcpy(&bits, &value, 4);
+        add(id, bits);
+    };
+    add(0, VK_FALSE);
+    uint32_t transparent = 0, grain = 0;
+    for (int m = 0; m < material_count(); ++m) {
+        if (material(uint8_t(m)).flags & kMatTransparent) transparent |= 1u << m;
+        if (material(uint8_t(m)).flags & kMatWoodGrain) grain |= 1u << m;
+    }
+    add(1, transparent);
+    add(2, grain);
+    add(3, uint32_t(material_count()));
+    for (int m = 1; m < material_count(); ++m) {
+        const Material& mt = material(uint8_t(m));
+        const float look[7] = {mt.baseColor[0], mt.baseColor[1], mt.baseColor[2], mt.noiseAmp,
+                               mt.labColor[0], mt.labColor[1], mt.labColor[2]};
+        for (int k = 0; k < 7; ++k) addf(uint32_t(8 + 7 * m + k), look[k]);
+    }
     for (int loop = 0; loop < 2; ++loop) {
-        const VkBool32 value = loop ? VK_TRUE : VK_FALSE;
-        const VkSpecializationInfo si{1, &sme, sizeof(value), &value};
+        spec[0] = loop ? VK_TRUE : VK_FALSE;
+        const VkSpecializationInfo si{uint32_t(sme.size()), sme.data(), spec.size() * 4, spec.data()};
         cpci.stage.pSpecializationInfo = &si;
         VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, loop ? &pipelineLoop_ : &pipeline_));
     }

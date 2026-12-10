@@ -76,7 +76,8 @@ from MSYS2 UCRT64). Design: `docs/design.md`. Helper rules: `docs/agents.md`. Ho
   `build/boomroom.exe --selftest out.json` (renders offscreen and writes numbers).
 - **Playtests**: `tools/playtest_monitor.ps1` logs a session to `tools/playtest_logs/` and prints a summary
   (`tools/playtest_monitor.md`).
-- **Engine vs game**: engine is `src/core`, `src/sim`, `src/render` and `shaders/`; game is `src/app`. Not
-  fully split yet: the M1 room builder, the materials table and `Simulation::reset_room` still sit in the
-  engine; ask before moving them.
+- **Engine vs game**: engine is `src/engine` (`core`, `sim`, `render`, `shaders`; CMake libraries `boomsim`
+  and `boomrender`), game is `src/game` (library `boomgame`: materials and levels; exe `boomroom`: main,
+  camera, lab UI, self-test). The engine never includes game headers: the game registers its materials
+  (`register_game_materials`) and its level (`Simulation::set_scene`) at start-up. Tests link both.
 - No git identity is set on this PC: commit with `git -c user.name=Mat -c user.email=mathew.manchester97@gmail.com`.

@@ -2,6 +2,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -294,7 +295,10 @@ public:
     bool fetch(Snapshot& out);
     // Queued edits, applied at the start of the next tick. Thread-safe.
     void damage_sphere(float cx, float cy, float cz, float radius, float amount);
-    void reset_room();
+    // The scene builder: the game's function that fills a cleared world with its level.
+    // reset_scene() queues a rebuild with it (an empty world if none is set). Set it before start().
+    void set_scene(std::function<void(World&)> build) { sceneBuilder_ = std::move(build); }
+    void reset_scene();
 
     // --- synchronous use (tests); do not mix with start() ---
     World& world() { return world_; }
@@ -317,6 +321,8 @@ public:
     const std::vector<uint8_t>& lost() const { return lost_; }
 
 private:
+    std::function<void(World&)> sceneBuilder_;  // set by the game (set_scene)
+
     // A piece cut off from the ground. Small ones are rigid bodies that tumble (their voxels are
     // out of the world grid while they fly); big ones fall straight down inside the grid.
     struct Sample {

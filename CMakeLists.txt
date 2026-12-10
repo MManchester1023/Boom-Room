@@ -44,31 +44,37 @@ target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/
 target_link_libraries(imgui PUBLIC SDL3::SDL3 Vulkan::Vulkan)
 
 
+# ---------------------------------------------------------------- engine (src/engine)
+# Knows nothing about Boom Room's materials or levels: the game registers those at start-up.
+set(ENGINE_DIR ${CMAKE_SOURCE_DIR}/src/engine)
+
 # Simulation: no window or renderer dependencies, so it can be tested headless. The
-# load-path solve uses Vulkan compute when a GPU is available (src/sim/gpu_fem.cpp).
+# load-path solve uses Vulkan compute when a GPU is available (sim/gpu_fem.cpp).
 add_library(boomsim STATIC
-  src/sim/material.cpp src/sim/world.cpp src/sim/fem.cpp src/sim/gpu_fem.cpp src/sim/loadpath.cpp src/sim/simulation.cpp
-  src/core/thread_pool.cpp)
-target_include_directories(boomsim PUBLIC src)
+  ${ENGINE_DIR}/sim/material.cpp ${ENGINE_DIR}/sim/world.cpp ${ENGINE_DIR}/sim/fem.cpp ${ENGINE_DIR}/sim/gpu_fem.cpp
+  ${ENGINE_DIR}/sim/loadpath.cpp ${ENGINE_DIR}/sim/simulation.cpp
+  ${ENGINE_DIR}/core/thread_pool.cpp)
+target_include_directories(boomsim PUBLIC ${ENGINE_DIR})
 target_compile_options(boomsim PRIVATE -O3 -march=x86-64-v3 -Wall -Wextra)
 # Vulkan structs are zero-filled with {sType} initialisers.
-set_source_files_properties(src/sim/gpu_fem.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+set_source_files_properties(${ENGINE_DIR}/sim/gpu_fem.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
 
 # Shaders compiled to C arrays and included at build time.
+set(SHADER_SRC ${ENGINE_DIR}/shaders)
 set(SHADER_OUT ${CMAKE_BINARY_DIR}/shaders)
 file(MAKE_DIRECTORY ${SHADER_OUT})
 set(SHADER_INCS)
 foreach(sh raymarch.comp)
   add_custom_command(OUTPUT ${SHADER_OUT}/${sh}.inc
-    COMMAND Vulkan::glslc --target-env=vulkan1.3 -O -mfmt=c ${CMAKE_SOURCE_DIR}/shaders/${sh} -o ${SHADER_OUT}/${sh}.inc
-    DEPENDS ${CMAKE_SOURCE_DIR}/shaders/${sh} ${CMAKE_SOURCE_DIR}/shaders/common.glsl)
+    COMMAND Vulkan::glslc --target-env=vulkan1.3 -O -mfmt=c ${SHADER_SRC}/${sh} -o ${SHADER_OUT}/${sh}.inc
+    DEPENDS ${SHADER_SRC}/${sh} ${SHADER_SRC}/common.glsl)
   list(APPEND SHADER_INCS ${SHADER_OUT}/${sh}.inc)
 endforeach()
-# Load-path solver kernels: shaders/fem.comp built once per kernel (KERNEL=1..10).
+# Load-path solver kernels: fem.comp built once per kernel (KERNEL=1..10).
 foreach(k RANGE 1 10)
   add_custom_command(OUTPUT ${SHADER_OUT}/fem${k}.comp.inc
-    COMMAND Vulkan::glslc --target-env=vulkan1.2 -O -DKERNEL=${k} -mfmt=c ${CMAKE_SOURCE_DIR}/shaders/fem.comp -o ${SHADER_OUT}/fem${k}.comp.inc
-    DEPENDS ${CMAKE_SOURCE_DIR}/shaders/fem.comp)
+    COMMAND Vulkan::glslc --target-env=vulkan1.2 -O -DKERNEL=${k} -mfmt=c ${SHADER_SRC}/fem.comp -o ${SHADER_OUT}/fem${k}.comp.inc
+    DEPENDS ${SHADER_SRC}/fem.comp)
   list(APPEND SHADER_INCS ${SHADER_OUT}/fem${k}.comp.inc)
 endforeach()
 add_custom_target(shaders DEPENDS ${SHADER_INCS})
@@ -79,15 +85,26 @@ if(WIN32)
   target_link_libraries(boomsim PUBLIC winmm)  # timeBeginPeriod for the 60 Hz debris thread
 endif()
 
-add_executable(boomroom
-  src/app/main.cpp src/app/camera.cpp
-  src/render/vk_context.cpp src/render/renderer.cpp src/render/vma_impl.cpp)
-add_dependencies(boomroom shaders)
-target_include_directories(boomroom PRIVATE src ${SHADER_OUT} ${vma_SOURCE_DIR}/include)
-target_link_libraries(boomroom PRIVATE boomsim imgui SDL3::SDL3 Vulkan::Vulkan)
+# Renderer: Vulkan voxel ray marcher, window surface (SDL3) and the ImGui backend.
+add_library(boomrender STATIC
+  ${ENGINE_DIR}/render/vk_context.cpp ${ENGINE_DIR}/render/renderer.cpp ${ENGINE_DIR}/render/vma_impl.cpp)
+add_dependencies(boomrender shaders)
+target_include_directories(boomrender PUBLIC ${ENGINE_DIR} ${vma_SOURCE_DIR}/include PRIVATE ${SHADER_OUT})
+target_link_libraries(boomrender PUBLIC boomsim imgui SDL3::SDL3 Vulkan::Vulkan)
+target_compile_options(boomrender PRIVATE -O2 -Wall)
+
+# ---------------------------------------------------------------- game (src/game)
+# Boom Room's content (materials, levels), shared by the game and the tests.
+add_library(boomgame STATIC src/game/materials.cpp src/game/scenes.cpp)
+target_include_directories(boomgame PUBLIC src)
+target_link_libraries(boomgame PUBLIC boomsim)
+target_compile_options(boomgame PRIVATE -O2 -Wall)
+
+add_executable(boomroom src/game/main.cpp src/game/camera.cpp)
+target_link_libraries(boomroom PRIVATE boomgame boomrender boomsim imgui SDL3::SDL3 Vulkan::Vulkan)
 target_compile_options(boomroom PRIVATE -O2 -Wall)
 
 enable_testing()
 add_executable(sim_tests tests/sim_tests.cpp)
-target_link_libraries(sim_tests PRIVATE boomsim)
+target_link_libraries(sim_tests PRIVATE boomgame boomsim)
 add_test(NAME sim_tests COMMAND sim_tests)
