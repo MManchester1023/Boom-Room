@@ -3,6 +3,7 @@
 Newest first. ✔ #N marks a finished STATUS item.
 
 ## 2026-12-09
+- Round 10 stats log added (Mat played with the monitor): frames ~17 ms, worst 22.5 ms, no stutter; collapse 26.6 s, longest pause 1.3 s; sim step while falling median 41 ms (#33 still shows in the numbers).
 - Playtest round 10 logged: Mat is happy with how the game looks and performs. Asked whether it closes #21 and #33. Nothing built.
 - Guard hook: ack gate removed (Mat). In the desktop app the session transcript keeps only each turn's final reply, so a mid-turn ack line was never found and every tool stayed blocked. The read gate and force-push block stay; 20 sample calls pass. CLAUDE.md, agents.md (repo and Mat's templates) and `guard-hook.md` no longer mention the ack.
 - Engine and game code separated (Mat). Engine in `src/engine` (core, sim, render, shaders; libraries boomsim + boomrender), game in `src/game` (boomgame: materials, M1 room; boomroom exe). The engine holds no material values or levels: the game registers its material table (`set_materials`) and scene builder (`Simulation::set_scene`, was `reset_room`). Material looks (art/lab colour, surface noise, glass and wood-grain flags) now come from the table; the shader gets them as specialization constants. Measured: a uniform or storage buffer table made every view ~22% slower (art 2.38 -> 2.91 ms, lab 1.89 -> 2.29 ms, 3 runs each, same machine); with specialization constants it is back to 2.39 / 1.89 ms. Self-test images and outcomes identical to before (luma, classes, failed and landed counts); sim_tests 25/25.
