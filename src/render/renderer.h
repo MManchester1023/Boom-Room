@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -21,6 +22,7 @@ public:
         int labView = 0;        // 0 load, 1 health, 2 material
         int hover[3] = {0, 0, 0};
         bool hoverValid = false;
+        bool debrisLoop = false;  // test every debris piece on every ray (old path, for comparison)
         float sunDir[3] = {0.45f, 0.80f, 0.30f};
     };
 
@@ -33,9 +35,16 @@ public:
     // Rotating debris pieces drawn on top of the grid (STATUS #11); replaces the previous list.
     // Pieces beyond kMaxDebris, or past the cell budget, are not drawn.
     void set_debris(const std::vector<DebrisPose>& debris);
-    static constexpr int kMaxDebris = 256;
-    static constexpr uint32_t kDebrisHeaderWords = 6400;     // count + per-piece headers (24 words each)
-    static constexpr uint32_t kDebrisCellWords = 1u << 21;   // cells of all pieces together
+    // Rested pieces stay in the list too (STATUS #34), so a big collapse can hold several hundred.
+    static constexpr int kMaxDebris = 1024;
+    static constexpr uint32_t kDebrisHeaderWords = 4 + 24 * kMaxDebris;  // count + per-piece headers (24 words each)
+    // Cells of all pieces together (bounding boxes, air included): 2M words = 8 MB per frame,
+    // ~45x the intact room's solid voxels.
+    static constexpr uint32_t kDebrisCellWords = 1u << 21;
+    // Coarse grid of piece lists so a ray only tests pieces near it: cells of kDebrisCoarse voxels
+    // (must match DEBRIS_COARSE in raymarch.comp); per-cell start table plus piece indices.
+    static constexpr int kDebrisCoarse = 8;
+    static constexpr uint32_t kDebrisListWords = 1u << 18;
 
     // Window path. Returns false when the swapchain must be recreated.
     bool draw_frame(const View& view, ImDrawData* ui);
@@ -81,8 +90,12 @@ private:
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkDescriptorPool descPool_ = VK_NULL_HANDLE;
     std::vector<DebrisPose> debris_;
+    std::vector<std::array<int, 6>> boxes_;  // write_debris scratch: coarse-cell box per piece
+    std::vector<uint32_t> fillPos_, list_;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
-    VkPipeline pipeline_ = VK_NULL_HANDLE;
+    VkPipeline pipeline_ = VK_NULL_HANDLE;       // debris through the coarse grid
+    VkPipeline pipelineLoop_ = VK_NULL_HANDLE;   // debris: every piece on every ray (old path)
+    bool gridFits_ = true;
     VkQueryPool queries_ = VK_NULL_HANDLE;
     Image voxels_, output_;
     bool voxelsInitialized_ = false;
