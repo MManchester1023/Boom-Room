@@ -1,6 +1,7 @@
 // Headless unit tests for the voxel destruction simulation. No framework: CHECK records
 // failures, each test prints PASS/FAIL, main returns nonzero if any test failed.
 #include <algorithm>
+#include <thread>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1296,6 +1297,87 @@ void probe_shots() {
                         s.fallingChunks, s.overhangMs, s.rebuilds, s.overhangMaxPasses, ms_since(t0));
         }
 }
+// Probe (not a test), STATUS #33: where the sim step's time goes while pieces fall. Runs the M1
+// room with three walls cut (the test 14 / self-test collapse) on the sim thread with the game's
+// default tuning, samples the stats every 100 ms like the game's BOOM_LOG, and splits the time of
+// the samples with pieces falling by phase. Each setting runs `runs` times (default 3). `big` turns
+// the overhang rule off so the roof fails through the stress solve: a bigger collapse, closer to
+// the 12-15k voxel ones in the playtest logs. Run as `sim_tests probe-step [runs] [big]`.
+void probe_step(int runs, bool big) {
+    struct Variant { const char* name; bool settle; };
+    for (const Variant& var : {Variant{"settle before rest on (current)", true}, Variant{"settle before rest off (pre-#30)", false}}) {
+        std::printf("%s\n", var.name);
+        for (int run = 0; run < runs; ++run) {
+            Simulation sim(128, 48, 128);
+            sim.tuning().settleBeforeRest = var.settle;
+            if (big) sim.tuning().overhangReach = 0;
+            sim.set_scene([](World& w) {
+                build_m1_room(w);
+                w.fill(20, 2, 22, 21, 31, 101, MAT_AIR);
+                w.fill(102, 2, 22, 103, 31, 101, MAT_AIR);
+                w.fill(22, 2, 20, 101, 31, 21, MAT_AIR);
+            });
+            sim.reset_scene();
+            sim.start();
+            Simulation::Snapshot snap;
+            Simulation::Stats prev{}, acc{};
+            std::vector<double> ticks;
+            double fallingS = 0;
+            int maxFalling = 0, calm = 0;
+            bool seen = false;
+            const auto t0 = Clock::now();
+            while (ms_since(t0) < 120000.0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                sim.fetch(snap);
+                const Simulation::Stats& s = snap.stats;
+                if (s.fallingChunks > 0) {
+                    seen = true;
+                    calm = 0;
+                    fallingS += 0.1;
+                    maxFalling = std::max(maxFalling, s.fallingChunks);
+                    ticks.push_back(s.tickMs);
+                    acc.ticks += s.ticks - prev.ticks;
+                    acc.tickMsTotal += s.tickMsTotal - prev.tickMsTotal;
+                    acc.chunksMsTotal += s.chunksMsTotal - prev.chunksMsTotal;
+                    acc.buildMsTotal += s.buildMsTotal - prev.buildMsTotal;
+                    acc.stiffMsTotal += s.stiffMsTotal - prev.stiffMsTotal;
+                    acc.iterateMsTotal += s.iterateMsTotal - prev.iterateMsTotal;
+                    acc.stressMsTotal += s.stressMsTotal - prev.stressMsTotal;
+                    acc.cutCheckMsTotal += s.cutCheckMsTotal - prev.cutCheckMsTotal;
+                    acc.overhangMs += s.overhangMs - prev.overhangMs;
+                    acc.stiffUpdates += s.stiffUpdates - prev.stiffUpdates;
+                    acc.stiffFromHits += s.stiffFromHits - prev.stiffFromHits;
+                    acc.rebuilds += s.rebuilds - prev.rebuilds;
+                    acc.rebuildsForLanding += s.rebuildsForLanding - prev.rebuildsForLanding;
+                    acc.totalIterations += s.totalIterations - prev.totalIterations;
+                    acc.stressChecks += s.stressChecks - prev.stressChecks;
+                } else if (seen && ++calm >= 30) {
+                    break;
+                }
+                prev = s;
+            }
+            const Simulation::Stats fin = snap.stats;
+            sim.stop();
+            std::sort(ticks.begin(), ticks.end());
+            auto q = [&](double f) { return ticks.empty() ? 0.0 : ticks[size_t(f * double(ticks.size() - 1))]; };
+            const double total = std::max(acc.tickMsTotal, 1e-9);
+            const double rebuildMs = acc.buildMsTotal - acc.stiffMsTotal;
+            std::printf("  run %d: falling %.1f s (max %d pieces), failed %d; sampled tick median %.1f ms, p90 %.1f, max %.1f\n",
+                        run + 1, fallingS, maxFalling, fin.failedVoxels, q(0.5), q(0.9), ticks.empty() ? 0.0 : ticks.back());
+            std::printf("         while falling: %lld ticks, %.1f ms each on average, %.0f%% busy\n", acc.ticks,
+                        acc.tickMsTotal / std::max<long long>(acc.ticks, 1), 100.0 * acc.tickMsTotal / (fallingS * 1000.0));
+            std::printf("         time: pieces %.0f%% (%.0f ms), stiffness updates %.0f%% (%d, %d from hits), rebuilds %.0f%% (%d, %d for landed pieces), "
+                        "CG %.0f%% (%lld it), stress checks %.0f%% (%d), other %.0f%%; inside the rebuilds: cut-piece checks %.0f%%, overhang rule %.0f%%\n",
+                        100 * acc.chunksMsTotal / total, acc.chunksMsTotal, 100 * acc.stiffMsTotal / total, acc.stiffUpdates, acc.stiffFromHits,
+                        100 * rebuildMs / total, acc.rebuilds, acc.rebuildsForLanding, 100 * acc.iterateMsTotal / total, acc.totalIterations,
+                        100 * acc.stressMsTotal / total, acc.stressChecks,
+                        100 * (total - acc.chunksMsTotal - acc.buildMsTotal - acc.iterateMsTotal - acc.stressMsTotal) / total,
+                        100 * acc.cutCheckMsTotal / total, 100 * acc.overhangMs / total);
+            std::fflush(stdout);
+        }
+    }
+}
+
 // Probe (not a test): the room collapse of test 14, run longer, with cracking off and on, twice
 // each. Run as `sim_tests probe-crack`.
 void probe_crack() {
@@ -1374,6 +1456,10 @@ int main(int argc, char** argv) {
     register_game_materials();  // the tests build with Boom Room's materials and room
     if (argc > 1 && std::string(argv[1]) == "probe-shots") {
         probe_shots();
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "probe-step") {
+        probe_step(argc > 2 ? std::atoi(argv[2]) : 3, argc > 3 && std::string(argv[3]) == "big");
         return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "probe-crack") {

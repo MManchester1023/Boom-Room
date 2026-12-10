@@ -224,6 +224,9 @@ public:
         double chunksMsTotal = 0;       // update_chunks: falling pieces, rigid physics, landing
         double publishMsTotal = 0;      // publish() snapshot copies
         double tickMsTotal = 0;         // all ticks
+        long long ticks = 0;            // #33: steps since reset
+        int stiffFromHits = 0;          // #33: stiffness updates started by deferred debris-hit damage
+        int rebuildsForLanding = 0;     // #33: rebuilds started by landed pieces waiting to join the grid
         double stressMsTotal = 0;       // stress checks and the early-check probes
         int rebuilds = 0;               // mesh rebuilds since reset
         double startResidual = 0;       // relative residual at the start of the current solve (warm start)

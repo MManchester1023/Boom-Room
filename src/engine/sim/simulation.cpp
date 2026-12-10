@@ -618,9 +618,13 @@ void Simulation::step(double dt) {
     // Deferred hit damage goes in once the running solve has been checked (or nothing is solving).
     if (hitDamagePending_ && stressChecked_) {
         hitDamagePending_ = false;
+        if (!stiffnessDirty_ && !topologyDirty_) ++stats_.stiffFromHits;
         stiffnessDirty_ = true;
     }
-    if (pendingLanded_ > 0 && (chunks_.empty() || pendingLanded_ >= tuning_.debrisBatchVoxels)) topologyDirty_ = true;
+    if (pendingLanded_ > 0 && (chunks_.empty() || pendingLanded_ >= tuning_.debrisBatchVoxels)) {
+        if (!topologyDirty_) ++stats_.rebuildsForLanding;
+        topologyDirty_ = true;
+    }
     if (topologyDirty_) rebuild_topology();
     else if (stiffnessDirty_ && fem_.windowed()) rebuild_topology();  // the mesh is only a window
     else if (stiffnessDirty_) {
@@ -682,6 +686,7 @@ void Simulation::step(double dt) {
     worldLock.unlock();
     stats_.tickMs = ms_since(t0);
     stats_.tickMsTotal += stats_.tickMs;
+    ++stats_.ticks;
     const auto tp = Clock::now();
     publish();
     stats_.publishMsTotal += ms_since(tp);

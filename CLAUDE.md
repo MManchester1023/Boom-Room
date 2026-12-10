@@ -9,7 +9,7 @@ General rules for any project. Project-specific rules go in a section at the end
   first), `CREDITS.md` (assets, libraries, tools with source and licence), `agents.md` (copy from
   Mat's template), plus the design doc and `playtestnotes.md` for games. `CLAUDE.md` stays at the root.
 
-- **subagents**: divide work with subagent swarms while you work alongside them. Total usage shouldn't go
+- **subagents**: divide work with subagent swarms while you work alongside them for every task. Total usage shouldn't go
   above normal. Review what helpers hand back, and say in the end reply what went to them. Reference
   @docs/agents.md for rules and guidelines.
 
