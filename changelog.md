@@ -3,6 +3,8 @@
 Newest first. ✔ #N marks a finished STATUS item.
 
 ## 2026-12-09
+- Playtest round 9 logged (falling looks good; pieces pop into place when they turn solid and pop again when they move) -> STATUS #34. Nothing built.
+
 - ✔ #32 (round 8 #1, Mat chose (a) smarter supports): the overhang rule no longer drops roof the stress solve would hold. Measured first with a new probe (`sim_tests probe-shots`: the M1 room with 5 roof holes and 3 wall breaches, 4 fixed layouts, 20 s): with the rule on, 1,178-1,591 more roof voxels fell at once than with it off (roof left 8,539-9,012 vs 10,126-10,218 of 10,464). Cause: only wall columns counted as support, so roof held up by beams or by a span the other way, and strips beside holes, were cut loose. Now anything held at both ends of its row (a span), or resting on or hanging from such a voxel, supports others too, spread over up to `overhangMaxPasses` 6 passes (3 needed); voxels held only by the 1 m reach still never support others, so overhangs cannot chain. After: the 4 shot-up roofs keep exactly what they keep with the rule off (released 0); test 22's 1.7 m cantilever still loses its last 0.7 m; the room collapse (3 walls cut) still drops 8,356 voxels of roof at step 1 (was 8,740 at step 0), rest step 130. Cost: the rule now takes ~10-13 ms per rebuild on the sim thread (5.9 before). 24/24 pass. Not seen by eye.
 - Playtest round 8 logged (parts of the roof fall unexpectedly; settling looks okay; sim step slower in the log) -> STATUS #32, #33. Nothing built.
 
