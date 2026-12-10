@@ -612,6 +612,7 @@ void Simulation::step(double dt) {
     const auto tc = Clock::now();
     update_chunks(dt);
     apply_debris_events();
+    if (!restShapes_.empty()) sync_rest_shapes();  // #34
     stats_.chunksMsTotal += ms_since(tc);
     // Small landed pieces wait for a batch, a forced rebuild, or the end of the collapse.
     // Deferred hit damage goes in once the running solve has been checked (or nothing is solving).
@@ -785,6 +786,8 @@ void Simulation::apply_edits() {
             build_m1_room(world_);
             chunks_.clear();
             rubble_.assign(world_.count(), 0);
+            restShapes_.clear();
+            restOwner_.assign(world_.count(), -1);
             dirtyAll_ = true;
             pendingLanded_ = 0;
             stats_ = Stats{};
@@ -1288,7 +1291,7 @@ void Simulation::land_rigid(Chunk& c) {
             for (int i = 0; i < 9; ++i) score += t.m[i] * R.m[i];
             if (score > bestScore) { bestScore = score; best = t; }
         }
-    struct Cell { int x, y, z; uint32_t packed; };
+    struct Cell { int x, y, z; uint32_t packed; int32_t src; };  // src: local cell it came from (#34)
     std::vector<Cell> out;
     out.reserve(c.cells.size() / 4 + 8);
     double shift[3] = {0, 0, 0};
@@ -1305,7 +1308,7 @@ void Simulation::land_rigid(Chunk& c) {
                     first = false;
                 }
                 out.push_back({int(std::lround(a[0] + shift[0])), int(std::lround(a[1] + shift[1])),
-                               int(std::lround(a[2] + shift[2])), pk});
+                               int(std::lround(a[2] + shift[2])), pk, int32_t(x + c.dim[0] * (y + c.dim[1] * z))});
             }
     stats_.landVoxelsIn += long(out.size());
     if (tuning_.landKeepAngle && !out.empty()) {
@@ -1320,7 +1323,8 @@ void Simulation::land_rigid(Chunk& c) {
                     const uint32_t pk = c.cells[size_t(x + c.dim[0] * (y + c.dim[1] * z))];
                     if (!(pk & 0xff)) continue;
                     const V3 w = c.pos + R * (V3{(x + 0.5) * h, (y + 0.5) * h, (z + 0.5) * h} - c.com);
-                    out.push_back({int(std::floor(w.x / h)), int(std::floor(w.y / h)), int(std::floor(w.z / h)), pk});
+                    out.push_back({int(std::floor(w.x / h)), int(std::floor(w.y / h)), int(std::floor(w.z / h)), pk,
+                                   int32_t(x + c.dim[0] * (y + c.dim[1] * z))});
                 }
         int blo[3] = {1 << 30, 1 << 30, 1 << 30}, bhi[3] = {-(1 << 30), -(1 << 30), -(1 << 30)};
         for (const Cell& k : out) {
@@ -1334,8 +1338,9 @@ void Simulation::land_rigid(Chunk& c) {
                     const V3 l = Rt * (V3{(X + 0.5) * h, (Y + 0.5) * h, (Z + 0.5) * h} - c.pos) + c.com;
                     const int lx = int(std::floor(l.x / h)), ly = int(std::floor(l.y / h)), lz = int(std::floor(l.z / h));
                     if (lx < 0 || ly < 0 || lz < 0 || lx >= c.dim[0] || ly >= c.dim[1] || lz >= c.dim[2]) continue;
-                    const uint32_t pk = c.cells[size_t(lx + c.dim[0] * (ly + c.dim[1] * lz))];
-                    if (pk & 0xff) out.push_back({X, Y, Z, pk});
+                    const int32_t li = int32_t(lx + c.dim[0] * (ly + c.dim[1] * lz));
+                    const uint32_t pk = c.cells[size_t(li)];
+                    if (pk & 0xff) out.push_back({X, Y, Z, pk, li});
                 }
         auto key = [](const Cell& k) { return (int64_t(k.x + 4096) << 26) | (int64_t(k.y + 4096) << 13) | int64_t(k.z + 4096); };
         std::stable_sort(out.begin(), out.end(), [&](const Cell& a, const Cell& b) { return key(a) < key(b); });
@@ -1397,6 +1402,8 @@ void Simulation::land_rigid(Chunk& c) {
     }
     stats_.maxLandLift = std::max(stats_.maxLandLift, dy - dy0);
     if (dy - dy0 > 4) ++stats_.bigLandLifts;
+    std::vector<std::pair<size_t, int32_t>> written;
+    written.reserve(out.size());
     for (size_t i = 0; i < out.size(); ++i) {
         if (!keep[i]) continue;
         const Cell& k = out[i];
@@ -1408,8 +1415,141 @@ void Simulation::land_rigid(Chunk& c) {
         world_.chunk[v] = -1;
         if (rubble_.size() == world_.count()) rubble_[v] = 1;
         c.voxels.push_back(v);
+        written.emplace_back(v, k.src);
     }
     voxelsChanged_ = true;
+    // #34: keep the piece as it lay (moved by the same whole-voxel shift as its grid copy).
+    if (tuning_.keepRestShape && c.rigid && !written.empty()) keep_rest_shape(c, written, V3{dx * h, dy * h, dz * h});
+}
+
+// STATUS #34: remembers a landed rigid piece for drawing (see Tuning::keepRestShape).
+void Simulation::keep_rest_shape(const Chunk& c, const std::vector<std::pair<size_t, int32_t>>& written, const V3& shift) {
+    const size_t n = world_.count();
+    if (restOwner_.size() != n) restOwner_.assign(n, -1);
+    RestShape rs;
+    rs.body.id = c.id;
+    rs.body.rigid = true;
+    for (int a = 0; a < 3; ++a) rs.body.dim[a] = c.dim[a];
+    rs.body.cells.assign(c.cells.size(), 0u);
+    for (const auto& [v, l] : written) rs.body.cells[size_t(l)] = c.cells[size_t(l)];  // only what is in the grid
+    rs.body.com = c.com;
+    rs.body.pos = c.pos + shift;
+    rs.body.q = c.q;
+    rs.body.cracks = c.cracks;
+    rs.map = written;
+    rs.order = restOrder_++;
+    for (const auto& [v, l] : written) {
+        const int32_t old = restOwner_[v];
+        if (old >= 0 && old != c.id) voxelsChanged_ = true;  // the old owner loses it at the next sync
+        restOwner_[v] = c.id;
+    }
+    restShapes_.push_back(std::move(rs));
+    while (int(restShapes_.size()) > std::max(0, tuning_.restShapeMax)) {
+        size_t oldest = 0;
+        for (size_t i = 1; i < restShapes_.size(); ++i)
+            if (restShapes_[i].order < restShapes_[oldest].order) oldest = i;
+        give_up_rest_shape(oldest);
+        ++stats_.restShapesGivenUp;
+    }
+    stats_.restShapes = int(restShapes_.size());
+}
+
+// Its voxels go back to being drawn by the grid.
+void Simulation::give_up_rest_shape(size_t i) {
+    RestShape& rs = restShapes_[i];
+    for (const auto& [v, l] : rs.map)
+        if (restOwner_[v] == rs.body.id) restOwner_[v] = -1;
+    voxelsChanged_ = true;
+    restShapes_.erase(restShapes_.begin() + long(i));
+    stats_.restShapes = int(restShapes_.size());
+}
+
+// A kept cell stays while any of its grid voxels is still solid, static and owned by the piece;
+// its damage follows the first of those.
+void Simulation::sync_rest_shapes() {
+    const size_t n = world_.count();
+    if (restOwner_.size() != n) restOwner_.assign(n, -1);
+    for (size_t i = 0; i < restShapes_.size();) {
+        RestShape& rs = restShapes_[i];
+        std::vector<uint32_t> now(rs.body.cells.size(), 0u);
+        size_t alive = 0;
+        for (auto it = rs.map.begin(); it != rs.map.end();) {
+            const size_t v = it->first;
+            const int32_t l = it->second;
+            if (restOwner_[v] != rs.body.id || !world_.mat[v] || world_.chunk[v] >= 0) {
+                if (restOwner_[v] == rs.body.id) restOwner_[v] = -1;
+                it = rs.map.erase(it);
+                voxelsChanged_ = true;
+                continue;
+            }
+            if (!now[size_t(l)]) {
+                const uint32_t d = uint32_t(std::clamp(world_.damage[v], 0.f, 1.f) * 255.f + 0.5f);
+                now[size_t(l)] = (rs.body.cells[size_t(l)] & 0xffu) | (d << 8);
+            }
+            ++alive;
+            ++it;
+        }
+        if (alive == 0) {
+            restShapes_.erase(restShapes_.begin() + long(i));
+            continue;
+        }
+        for (size_t k = 0; k < now.size(); ++k)
+            if (now[k] != rs.body.cells[k]) {
+                rs.body.cells.swap(now);
+                rs.dirty = true;
+                break;
+            }
+        ++i;
+    }
+    stats_.restShapes = int(restShapes_.size());
+}
+
+// A kept piece whose remaining voxels have all come loose together, in this one piece c, continues
+// as the rigid piece it was (same id, shape and pose); its voxels leave the grid and c.
+void Simulation::restore_rest_shapes(Chunk& c, std::vector<Chunk>& out) {
+    if (restShapes_.empty() || restOwner_.size() != world_.count()) return;
+    std::vector<int32_t> ids;
+    for (size_t v : c.voxels)
+        if (restOwner_[v] >= 0) ids.push_back(restOwner_[v]);
+    if (ids.empty()) return;
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    std::vector<uint8_t> take(world_.count(), 0);  // sparse use: cleared below
+    std::vector<size_t> taken;
+    for (int32_t id : ids) {
+        size_t si = restShapes_.size();
+        for (size_t i = 0; i < restShapes_.size(); ++i)
+            if (restShapes_[i].body.id == id) { si = i; break; }
+        if (si == restShapes_.size()) continue;
+        RestShape& rs = restShapes_[si];
+        bool whole = true;
+        for (const auto& [v, l] : rs.map)
+            if (restOwner_[v] == id && world_.mat[v] && world_.chunk[v] != c.id) { whole = false; break; }
+        if (!whole) continue;
+        std::vector<int32_t> list;
+        for (size_t k = 0; k < rs.body.cells.size(); ++k)
+            if (rs.body.cells[k] & 0xffu) list.push_back(int32_t(k));
+        Chunk p;
+        if (list.empty() || !build_part(rs.body, list, p)) continue;
+        p.id = id;
+        for (const auto& [v, l] : rs.map) {
+            if (restOwner_[v] != id || !world_.mat[v]) continue;
+            take[v] = 1;
+            taken.push_back(v);
+            world_.mat[v] = MAT_AIR;
+            world_.damage[v] = 0;
+            world_.chunk[v] = -1;
+            if (rubble_.size() == world_.count()) rubble_[v] = 0;
+            restOwner_[v] = -1;
+        }
+        restShapes_.erase(restShapes_.begin() + long(si));
+        out.push_back(std::move(p));
+        ++stats_.restShapesRestored;
+        voxelsChanged_ = true;
+    }
+    if (!taken.empty())
+        c.voxels.erase(std::remove_if(c.voxels.begin(), c.voxels.end(), [&](size_t v) { return take[v] != 0; }), c.voxels.end());
+    stats_.restShapes = int(restShapes_.size());
 }
 
 void Simulation::update_chunks(double dt) {
@@ -1594,14 +1734,61 @@ void Simulation::rebuild_topology() {
         }
         for (size_t u : c.voxels) world_.chunk[u] = c.id;
         if (trackLost_) for (size_t u : c.voxels) lost_[u] = 1;
-        std::vector<Chunk> parts;
-        if (tuning_.checkCutPieces) check_cut_piece(c, parts);  // may fail voxels and split the piece
-        if (!c.voxels.empty()) parts.insert(parts.begin(), std::move(c));
-        for (Chunk& p : parts) {
-            ++stats_.piecesCutOff;
-            stats_.largestCutOff = std::max(stats_.largestCutOff, int(p.voxels.size()));
-            make_rigid(p);
-            chunks_.push_back(std::move(p));
+        std::vector<Chunk> groups;
+        if (tuning_.keepRestShape && !restShapes_.empty()) {
+            // #34: kept pieces that came loose as a whole continue as they were; the rest of c
+            // (other rubble, structure) may now be in separate parts.
+            std::vector<Chunk> restored;
+            const size_t before = c.voxels.size();
+            restore_rest_shapes(c, restored);
+            for (Chunk& p : restored) {
+                ++stats_.piecesCutOff;
+                chunks_.push_back(std::move(p));
+            }
+            if (c.voxels.size() != before && !c.voxels.empty()) {
+                std::vector<uint8_t> in(n, 0);
+                for (size_t u : c.voxels) in[u] = 1;
+                bool firstGroup = true;
+                for (size_t s0 : c.voxels) {
+                    if (in[s0] != 1) continue;
+                    Chunk g;
+                    g.id = firstGroup ? c.id : nextChunkId_++;
+                    firstGroup = false;
+                    in[s0] = 2;
+                    std::vector<size_t> st{s0};
+                    while (!st.empty()) {
+                        const size_t u = st.back();
+                        st.pop_back();
+                        g.voxels.push_back(u);
+                        world_.chunk[u] = g.id;
+                        int x, y, z;
+                        world_.coords(u, x, y, z);
+                        const int nb[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+                        for (auto& d : nb) {
+                            const int a = x + d[0], b = y + d[1], e = z + d[2];
+                            if (!world_.inside(a, b, e)) continue;
+                            const size_t w = world_.index(a, b, e);
+                            if (in[w] == 1) { in[w] = 2; st.push_back(w); }
+                        }
+                    }
+                    groups.push_back(std::move(g));
+                }
+            } else if (!c.voxels.empty()) {
+                groups.push_back(std::move(c));
+            }
+        } else {
+            groups.push_back(std::move(c));
+        }
+        for (Chunk& g : groups) {
+            std::vector<Chunk> parts;
+            if (tuning_.checkCutPieces) check_cut_piece(g, parts);  // may fail voxels and split the piece
+            if (!g.voxels.empty()) parts.insert(parts.begin(), std::move(g));
+            for (Chunk& p : parts) {
+                ++stats_.piecesCutOff;
+                stats_.largestCutOff = std::max(stats_.largestCutOff, int(p.voxels.size()));
+                make_rigid(p);
+                chunks_.push_back(std::move(p));
+            }
         }
         voxelsChanged_ = true;
     }
@@ -2014,6 +2201,24 @@ void Simulation::publish_debris() {
         d.cells = c.shared;
         pub_.debris.push_back(std::move(d));
     }
+    // #34: rested pieces, drawn as they lay (after the moving ones: the renderer drops the tail).
+    for (RestShape& rs : restShapes_) {
+        Chunk& c = rs.body;
+        if (rs.dirty || !c.shared) {
+            c.shared = std::make_shared<const std::vector<uint32_t>>(c.cells);
+            rs.dirty = false;
+        }
+        DebrisPose d;
+        d.id = c.id;
+        const double h = kVoxelSize;
+        d.pos[0] = float(c.pos.x / h); d.pos[1] = float(c.pos.y / h); d.pos[2] = float(c.pos.z / h);
+        d.quat[0] = float(c.q.w); d.quat[1] = float(c.q.x); d.quat[2] = float(c.q.y); d.quat[3] = float(c.q.z);
+        d.com[0] = float(c.com.x / h); d.com[1] = float(c.com.y / h); d.com[2] = float(c.com.z / h);
+        d.resting = true;
+        d.dim[0] = c.dim[0]; d.dim[1] = c.dim[1]; d.dim[2] = c.dim[2];
+        d.cells = c.shared;
+        pub_.debris.push_back(std::move(d));
+    }
     ++pub_.version;
 }
 
@@ -2029,11 +2234,13 @@ void Simulation::publish() {
     pub_.nz = world_.nz;
     const size_t n = world_.count();
     pub_.voxels.resize(n);
+    const bool hidden = restOwner_.size() == n;
     for (size_t v = 0; v < n; ++v) {
         const uint32_t m = world_.mat[v];
         const uint32_t d = uint32_t(std::clamp(world_.damage[v], 0.f, 1.f) * 255.f + 0.5f);
         const uint32_t u = m ? uint32_t(std::clamp(util_[v], 0.f, 2.f) * 127.5f + 0.5f) : 0;
-        const uint32_t f = world_.chunk[v] >= 0 ? kFlagFalling : 0;
+        uint32_t f = world_.chunk[v] >= 0 ? kFlagFalling : 0;
+        if (m && f == 0 && hidden && restOwner_[v] >= 0) f = kFlagHidden;  // #34: drawn by its rest shape
         pub_.voxels[v] = m | (d << 8) | (u << 16) | (f << 24);
     }
     if (stressChanged_) {
