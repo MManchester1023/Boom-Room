@@ -1,22 +1,15 @@
 # Subagent rules
 
 The main agent plans, makes design and architecture decisions, reviews work and talks to the user.
-Subagents do small, well-defined jobs.
-
-## Good subagent tasks
-- Add one voxel structure or test-zone layout that follows an existing pattern.
-- Add one procedural texture or colour variation.
-- Add entries to material data (property values, interaction rules).
-- Write tests for behaviour that is already specified.
-- Search the code and report where something happens.
-- Run the build and tests and report the results.
+It works alongside the subagents, which do small, well-defined jobs.
 
 ## Keep with the main agent
-- Changes to the voxel storage format, voxel size or world scale.
-- Solvers: load paths, explosions, heat and fire, debris; threading and the frame budget.
-- Save and scenario format, core game loop, renderer architecture.
-- Game design, balance direction and anything the user has to decide.
-- Reviewing and merging subagent work.
+- Core architecture: data and storage formats, save/file formats, the main loop, threading, performance
+  budgets.
+- The hard systems of the project. Here: the voxel storage format, voxel size and world scale; solvers
+  (load paths, explosions, heat and fire, debris); save and scenario format; renderer architecture.
+- Design, balance direction and anything the user has to decide.
+- Reviewing and merging subagent work, commits, pushes, and the files in `docs/`.
 
 ## Every task brief states
 1. The goal, in one or two sentences.
@@ -26,10 +19,10 @@ Subagents do small, well-defined jobs.
 5. What to report back.
 
 ## Rules for subagents
-- Read `CLAUDE.md` first.
+- Read `CLAUDE.md` first (the guard hook asks for it and for a one-line ack).
 - Edit only the files named in the brief. If another file needs changing, stop and report it.
-- No new dependencies, downloaded assets or 3D tools.
-- Never edit `out/` by hand.
+- No new dependencies, downloaded assets or tools unless the brief allows them.
+- Never edit build output or generated files by hand.
 - Do not commit, push, delete files or update `docs/STATUS.md`.
 - Do not start other subagents.
 - If the brief is unclear or the task grows, stop and ask the main agent.
@@ -43,9 +36,10 @@ Subagents do small, well-defined jobs.
 
 ## Parallel work
 - No two subagents edit the same file at once.
+- Subagents that edit code while others do too work in their own git worktree; the main agent merges.
 
 ## Review
-The main agent reads the diff, runs the build and the scripted checks of any visual change
+The main agent reads the diff and runs the build, the tests and the scripted checks of any visual change
 before accepting it. A subagent saying it works is not enough.
 
 ## Model choice
