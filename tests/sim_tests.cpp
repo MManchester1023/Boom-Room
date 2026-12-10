@@ -1133,6 +1133,7 @@ void test_rest_shapes() {
         CHECK(tilt > 0.05);  // not lying on a face
         CHECK(dist < 1.0);   // no pop
         CHECK(dq > 0.999);
+        CHECK(keptCells == 40);  // the whole 10x2x2 block is drawn (two cells sharing one grid voxel were lost before)
     }
     // Hidden flags: every voxel the piece added carries kFlagHidden, nothing else does.
     size_t added = 0, addedHidden = 0, oldHidden = 0;

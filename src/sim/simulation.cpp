@@ -1431,12 +1431,37 @@ void Simulation::keep_rest_shape(const Chunk& c, const std::vector<std::pair<siz
     rs.body.rigid = true;
     for (int a = 0; a < 3; ++a) rs.body.dim[a] = c.dim[a];
     rs.body.cells.assign(c.cells.size(), 0u);
-    for (const auto& [v, l] : written) rs.body.cells[size_t(l)] = c.cells[size_t(l)];  // only what is in the grid
+    rs.map = written;
+    // Cells that lost their grid voxel to a neighbour when the piece was rasterized (two cells in
+    // one voxel) follow the voxel their centre lies in, if that voxel was written for this piece;
+    // otherwise they are not in the grid and are not drawn either.
+    std::vector<uint8_t> mapped(c.cells.size(), 0);
+    for (const auto& [v, l] : written) mapped[size_t(l)] = 1;
+    std::vector<size_t> mine;
+    mine.reserve(written.size());
+    for (const auto& [v, l] : written) mine.push_back(v);
+    std::sort(mine.begin(), mine.end());
+    const double h = kVoxelSize;
+    const M3 R = to_matrix(c.q);
+    for (int z = 0; z < c.dim[2]; ++z)
+        for (int y = 0; y < c.dim[1]; ++y)
+            for (int x = 0; x < c.dim[0]; ++x) {
+                const size_t l = size_t(x + c.dim[0] * (y + c.dim[1] * z));
+                if (mapped[l] || !(c.cells[l] & 0xffu)) continue;
+                const V3 w = c.pos + shift + R * (V3{(x + 0.5) * h, (y + 0.5) * h, (z + 0.5) * h} - c.com);
+                const int X = int(std::floor(w.x / h)), Y = int(std::floor(w.y / h)), Z = int(std::floor(w.z / h));
+                if (!world_.inside(X, Y, Z)) continue;
+                const size_t v = world_.index(X, Y, Z);
+                if (std::binary_search(mine.begin(), mine.end(), v)) {
+                    rs.map.emplace_back(v, int32_t(l));
+                    mapped[l] = 1;
+                }
+            }
+    for (const auto& [v, l] : rs.map) rs.body.cells[size_t(l)] = c.cells[size_t(l)];
     rs.body.com = c.com;
     rs.body.pos = c.pos + shift;
     rs.body.q = c.q;
     rs.body.cracks = c.cracks;
-    rs.map = written;
     rs.order = restOrder_++;
     for (const auto& [v, l] : written) {
         const int32_t old = restOwner_[v];
